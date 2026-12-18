@@ -4533,7 +4533,9 @@ impl App {
                     }
                 }
 
-                let playlists = self.playlists.clone();
+                // Others' public playlists are listed on the Playlists page, not here.
+                let me = self.settings.user.clone();
+                let playlists: Vec<Playlist> = self.playlists.iter().filter(|playlist| playlist.is_mine(&me)).cloned().collect();
                 let recent = self.recent.clone();
                 let (ready, view) = (self.ready.playlists, self.view.clone());
                 egui::ScrollArea::vertical()
@@ -6004,9 +6006,9 @@ impl App {
         if self.tv.is_some() { 128.0 } else { 176.0 }
     }
 
+    /// Mine first, then a section per other owner whose playlists are public.
     fn playlist_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let playlists = self.playlists.clone();
-        if playlists.is_empty() {
+        if self.playlists.is_empty() {
             list_state(
                 ui,
                 self.ready.playlists,
@@ -6016,10 +6018,29 @@ impl App {
             );
             return;
         }
+        let (mine, others) = api::by_owner(&self.playlists, &self.settings.user);
+        if !mine.is_empty() {
+            if !others.is_empty() {
+                section_heading(ui, t(Key::MyPlaylists));
+                ui.add_space(SPACE_S);
+            }
+            self.playlist_tiles(ctx, ui, &mine);
+        }
+        for (index, (owner, playlists)) in others.iter().enumerate() {
+            if index > 0 || !mine.is_empty() {
+                ui.add_space(SPACE_XL);
+            }
+            section_heading(ui, &i18n::from_owner(owner));
+            ui.add_space(SPACE_S);
+            self.playlist_tiles(ctx, ui, playlists);
+        }
+    }
+
+    fn playlist_tiles(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, playlists: &[Playlist]) {
         let card = tile_width(ui.available_width(), SPACE_L, self.tile_ideal(), 240.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(SPACE_L, SPACE_XL);
-            for playlist in &playlists {
+            for playlist in playlists {
                 self.ensure_cover(ctx, &playlist.cover_art);
                 let second = i18n::tracks(playlist.song_count);
                 if self.tile(

@@ -18,6 +18,8 @@ them. klang sends the proxy's headers itself.
 ## Features
 
 - Albums (a grid of covers), artists, playlists, search as you type
+- Playlists: yours, and the public ones of others on the server, under their
+  owner's name
 - Album, playlist and artist pages; artists lead with their best-known songs
   (the server's top list via Last.fm if configured, else Deezer's charts, else
   what was played most)
@@ -179,7 +181,8 @@ token>`: Subsonic `/rest/*` including streams, downloads and cover art,
 `/klang-requests/*`, `/klang-echo/*` and `/_gate/me`. The gate headers and
 Basic auth are not sent then. klang still sends Subsonic's `u` (the name from
 `/_gate/me`, which may differ from the account's) and `t`/`s` so the URLs keep
-their shape; Navidrome should go by the gate. A token that runs out within a minute is refreshed
+their shape; Navidrome should go by the gate. That name also decides which
+playlists are "mine". A token that runs out within a minute is refreshed
 before it is sent, and a 401 from the gate (`WWW-Authenticate: Bearer
 error="invalid_token"`) gets one refresh and the request once more. A refused
 refresh (`invalid_grant`, or 400/401 from the token endpoint) drops the tokens
@@ -268,7 +271,8 @@ Passwort; steht ein Reverse-Proxy davor, kommen seine Header oder Basic-Auth
 unter „Gateway (optional)“ dazu. Bietet der Server eine Anmeldung mit Konto an
 (`/_gate/sso`, siehe „Account login“), meldet sich klang auf dem Mac und dem
 iPhone im Browser mit diesem einen Konto an, Zwei-Faktor inklusive; Passwort
-und Gateway-Schlüssel braucht es dann nicht. Die optionalen Server-Erweiterungen und das,
+und Gateway-Schlüssel braucht es dann nicht. Öffentliche Playlists anderer
+stehen unter „Von …“ bei den Playlists. Die optionalen Server-Erweiterungen und das,
 was die App nach außen schickt, sind oben beschrieben.
 
 ## License

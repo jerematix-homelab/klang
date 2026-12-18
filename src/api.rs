@@ -428,6 +428,35 @@ pub struct Playlist {
     pub name: String,
     pub song_count: usize,
     pub cover_art: String,
+    /// The Navidrome user it belongs to: others' public playlists are listed too.
+    pub owner: String,
+}
+
+impl Playlist {
+    /// Whether it is `me`'s (Navidrome user names, any case); one without an owner counts as mine.
+    pub fn is_mine(&self, me: &str) -> bool {
+        self.owner.trim().is_empty() || self.owner.trim().to_lowercase() == me.trim().to_lowercase()
+    }
+}
+
+/// Playlists split into `me`'s and, per other owner (by name, any case),
+/// theirs; each keeps the server's order.
+pub fn by_owner(playlists: &[Playlist], me: &str) -> (Vec<Playlist>, Vec<(String, Vec<Playlist>)>) {
+    let mut mine = Vec::new();
+    let mut others: Vec<(String, Vec<Playlist>)> = Vec::new();
+    for playlist in playlists {
+        if playlist.is_mine(me) {
+            mine.push(playlist.clone());
+            continue;
+        }
+        let owner = playlist.owner.trim();
+        match others.iter_mut().find(|(name, _)| name.to_lowercase() == owner.to_lowercase()) {
+            Some((_, list)) => list.push(playlist.clone()),
+            None => others.push((owner.to_owned(), vec![playlist.clone()])),
+        }
+    }
+    others.sort_by_key(|(name, _)| name.to_lowercase());
+    (mine, others)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -669,6 +698,7 @@ impl Client {
                     name: text(item.get("name")),
                     song_count: number(item.get("songCount")) as usize,
                     cover_art: text(item.get("coverArt")),
+                    owner: text(item.get("owner")),
                 });
             }
         }
@@ -1621,6 +1651,17 @@ mod settings_tests {
         assert_eq!((account.refresh_token.as_str(), account.expires_at, account.name.as_str()), ("r", 1_700_000_000, "jerematix"));
         let again: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(again.account, Some(account));
+    }
+
+    #[test]
+    fn playlists_split_by_owner() {
+        let list = |name: &str, owner: &str| Playlist { id: name.into(), name: name.into(), owner: owner.into(), ..Default::default() };
+        let all = [list("Mine", "jeremy"), list("Hers", "julia"), list("Old", ""), list("Shared", "Jeremy"), list("Zed", "zoe"), list("Hers 2", "Julia")];
+        let (mine, others) = by_owner(&all, "JEREMY");
+        assert_eq!(mine.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Mine", "Old", "Shared"]);
+        let names: Vec<(&str, Vec<&str>)> =
+            others.iter().map(|(owner, lists)| (owner.as_str(), lists.iter().map(|p| p.name.as_str()).collect())).collect();
+        assert_eq!(names, [("julia", vec!["Hers", "Hers 2"]), ("zoe", vec!["Zed"])]);
     }
 }
 

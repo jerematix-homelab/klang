@@ -120,6 +120,29 @@ fn playlists() -> Vec<Playlist> {
         name: name.into(),
         song_count: count,
         cover_art: format!("cover-{id}"),
+        owner: String::new(),
+    })
+    .collect()
+}
+
+/// Julia's view of the server: two of her own, Jeremy's public ones, one of Zoe's.
+fn shared_playlists() -> Vec<Playlist> {
+    [
+        ("p-11", "Yoga am Morgen", 21, "julia"),
+        ("p-12", "Lieblingslieder 2026", 74, "Julia"),
+        ("p-1", "Fahrrad", 42, "jeremy"),
+        ("p-2", "Küche & Sonntag", 118, "jeremy"),
+        ("p-3", "Nachts wach", 27, "jeremy"),
+        ("p-5", "Regen in Hamburg", 63, "jeremy"),
+        ("p-13", "Roadtrip Süden", 35, "zoe"),
+    ]
+    .into_iter()
+    .map(|(id, name, count, owner)| Playlist {
+        id: id.into(),
+        name: name.into(),
+        song_count: count,
+        cover_art: format!("cover-{id}"),
+        owner: owner.into(),
     })
     .collect()
 }
@@ -745,6 +768,15 @@ fn preview_browse() {
     shot.app.view = View::Playlists;
     shot.shot("09-playlists", None);
 
+    // Others' public playlists: a section per owner; the sidebar lists only mine.
+    shot.scene(FULL);
+    let shared = shared_playlists();
+    shot.covers(&ids(&playlist_ids(&shared)));
+    shot.app.playlists = shared;
+    shot.app.view = View::Playlists;
+    shot.as_julia();
+    shot.shot("09b-playlists-others", None);
+
     shot.scene(FULL);
     shot.app.artists = artists();
     shot.app.view = View::ArtistAlbums { id: "a-1".into(), name: "Tocotronic".into() };
@@ -1067,6 +1099,14 @@ fn preview_phone() {
 
     shot.account_login(PHONE);
     shot.shot("35b-phone-login-account", None);
+
+    shot.scene(PHONE);
+    let shared = shared_playlists();
+    shot.covers(&ids(&playlist_ids(&shared)));
+    shot.app.playlists = shared;
+    shot.app.view = View::Playlists;
+    shot.as_julia();
+    shot.shot("36b-phone-playlists-others", None);
 
     shot.scene(PHONE);
     shot.covers(&ids(&album_ids(&all)));

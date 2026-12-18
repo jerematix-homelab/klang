@@ -683,6 +683,13 @@ pub fn signed_in_as(name: &str) -> String {
     if de() { format!("Angemeldet als {name}") } else { format!("Signed in as {name}") }
 }
 
+/// The heading over someone else's playlists: "Von Julia".
+pub fn from_owner(owner: &str) -> String {
+    let mut letters = owner.trim().chars();
+    let name: String = letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default();
+    if de() { format!("Von {name}") } else { format!("From {name}") }
+}
+
 /// A failed request to an extension: "Wunsch: HTTP 502".
 pub fn prefixed(prefix: Key, error: impl std::fmt::Display) -> String {
     format!("{}: {error}", t(prefix))
@@ -704,5 +711,8 @@ mod tests {
         assert_eq!(choice, Choice::System);
         let choice: Choice = serde_json::from_str("\"de\"").unwrap();
         assert_eq!(choice, Choice::De);
+        assert_eq!(from_owner("jeremy"), "From Jeremy");
+        TEST_LANG.with(|cell| cell.set(Some(Lang::De)));
+        assert_eq!(from_owner("élodie"), "Von Élodie");
     }
 }
