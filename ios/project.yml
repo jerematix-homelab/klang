@@ -16,7 +16,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: cloud.laudinger.klang
         PRODUCT_NAME: klang
         MARKETING_VERSION: "0.3.0"
-        CURRENT_PROJECT_VERSION: "2"
+        CURRENT_PROJECT_VERSION: "3"
         CODE_SIGN_STYLE: Automatic
         # Icon Composer file with light, dark and tinted variants; the PNG in
         # Assets.xcassets stays for scripts/make-ios.sh.

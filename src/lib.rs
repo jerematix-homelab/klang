@@ -8,6 +8,7 @@
 //! never blocks.
 
 mod api;
+mod auth;
 mod i18n;
 #[cfg(target_os = "ios")]
 mod now_playing;
@@ -758,7 +759,11 @@ fn is_rejection(raw: &str) -> bool {
 /// A failed request in words a listener understands; the raw text stays on hover.
 fn human_error(raw: &str) -> &'static str {
     let lower = raw.to_lowercase();
-    if lower.starts_with(&t(Key::PleaseFill).to_lowercase()) {
+    if raw == t(Key::SessionExpired) {
+        t(Key::SignInAgain)
+    } else if lower.starts_with(&t(Key::AccountPrefix).to_lowercase()) {
+        t(Key::AccountFailed)
+    } else if lower.starts_with(&t(Key::PleaseFill).to_lowercase()) {
         t(Key::DetailsMissing)
     } else if lower.contains("wrong username") || lower.contains("code 40") {
         t(Key::WrongLogin)
@@ -1198,6 +1203,58 @@ fn accent_button(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, width: f32)
     response
 }
 
+/// The second way beside the accent button: outlined, same size.
+fn outline_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
+    let text = ui.painter().layout_no_wrap(label.to_owned(), strong(TEXT_BODY), TEXT);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CONTROL), egui::Sense::click());
+    let fill = if response.hovered() || response.is_pointer_button_down_on() { hover_fill() } else { egui::Color32::TRANSPARENT };
+    let p = ui.painter();
+    p.rect_filled(rect, BUTTON_RADIUS, fill);
+    p.rect_stroke(rect, BUTTON_RADIUS, stroke(1.0, border()), egui::StrokeKind::Inside);
+    let text_rect = egui::Rect::from_min_size(egui::pos2(rect.center().x - text.size().x / 2.0, rect.top()), rect.size());
+    galley_in(p, text_rect, text, TEXT);
+    focus_ring(ui, rect, BUTTON_RADIUS, &response);
+    response
+}
+
+/// The accent button while what it started is under way: faint, not clickable.
+fn waiting_button(ui: &mut egui::Ui, label: &str, width: f32) {
+    let text = ui.painter().layout_no_wrap(label.to_owned(), strong(TEXT_BODY), TEXT_WEAK);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, CONTROL), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, BUTTON_RADIUS, accent_tint(0.18));
+    let text_rect = egui::Rect::from_min_size(egui::pos2(rect.center().x - text.size().x / 2.0, rect.top()), rect.size());
+    galley_in(p, text_rect, text, TEXT_WEAK);
+}
+
+/// A chevron and a label that fold part of a form open or shut; `true` when clicked.
+fn fold_toggle(ui: &mut egui::Ui, label: &str, open: bool) -> bool {
+    let label = ui.painter().layout_no_wrap(label.to_owned(), font(TEXT_SMALL), TEXT);
+    let (rect, toggle) = ui.allocate_exact_size(egui::vec2(ICON + SPACE_XS + label.size().x, ICON), egui::Sense::click());
+    let color = if open || toggle.hovered() { TEXT } else { TEXT_WEAK };
+    let chevron = rect.left_center() + egui::vec2(ICON / 2.0 - 2.0, 0.0);
+    let (a, b, c) = if open {
+        (egui::vec2(-4.0, -2.0), egui::vec2(0.0, 2.5), egui::vec2(4.0, -2.0))
+    } else {
+        (egui::vec2(-2.0, -4.0), egui::vec2(2.5, 0.0), egui::vec2(-2.0, 4.0))
+    };
+    ui.painter().add(egui::Shape::line(vec![chevron + a, chevron + b, chevron + c], stroke(1.5, color)));
+    let text_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + ICON + SPACE_XS, rect.top()), rect.max);
+    galley_in(ui.painter(), text_rect, label, color);
+    toggle.clicked()
+}
+
+/// "——  oder  ——" between two ways to sign in.
+fn or_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TEXT_SMALL + 4.0), egui::Sense::hover());
+    let text = ui.painter().layout_no_wrap(t(Key::Or).to_owned(), font(TEXT_SMALL), text_faint());
+    let (gap, y) = (text.size().x / 2.0 + SPACE_S, rect.center().y);
+    let p = ui.painter();
+    p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.center().x - gap, y)], stroke(1.0, border()));
+    p.line_segment([egui::pos2(rect.center().x + gap, y), egui::pos2(rect.right(), y)], stroke(1.0, border()));
+    p.galley(rect.center() - text.size() / 2.0, text, text_faint());
+}
+
 /// Small uppercase label above a group of entries or results.
 fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(
@@ -1412,6 +1469,8 @@ enum Msg {
     Done,
     /// The server turned the login down: back to the form, with the reason.
     LoginFailed(String),
+    /// Whether the server at this address offers account login (`/_gate/sso`).
+    Sso(String, Option<auth::Sso>),
     /// The places played from lately.
     History(Vec<Recent>),
     /// Catalogue results for a query.
@@ -2010,6 +2069,19 @@ struct App {
     login_error: Option<String>,
     /// The optional gateway fields of the login form are unfolded.
     show_gateway: bool,
+    /// The account's tokens when signed in with the server's account (the
+    /// settings' `account` lives here while the app runs, refreshed tokens included).
+    session: Arc<auth::Session>,
+    /// Whether the server at this address offers account login, as last asked.
+    sso: Option<(String, Option<auth::Sso>)>,
+    /// The address last asked about, and the one in the field and since when
+    /// (it is asked about once typing paused).
+    sso_asked: String,
+    sso_typed: (String, f64),
+    /// A sign-in in the browser is under way; its outcome arrives here.
+    signing_in: Option<Receiver<Result<auth::SignedIn, auth::Failure>>>,
+    /// The Navidrome password form is unfolded under the account button.
+    show_password_form: bool,
     ready: Ready,
     /// The stream of the chosen song has not arrived yet.
     stream_pending: bool,
@@ -2110,6 +2182,43 @@ fn settings_path() -> PathBuf {
     base.join("klang").join("settings.json")
 }
 
+/// One writer of settings.json at a time: the app, or a thread that just
+/// refreshed the account's tokens.
+static SETTINGS_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Write settings.json beside, then rename: a crash mid-write never leaves a
+/// broken file that would forget the login. Hold `SETTINGS_FILE`.
+fn write_settings_file(raw: &str) {
+    let path = settings_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(PathBuf::from(".").as_path()));
+    let partial = path.with_extension("json.partial");
+    if std::fs::write(&partial, raw).is_ok() {
+        let _ = std::fs::rename(&partial, &path);
+    }
+}
+
+/// The account's tokens changed on a request thread (a refresh rotated the
+/// refresh token, or the server refused it): into settings.json at once, the
+/// rest of the file as the app last wrote it. Otherwise the next start would
+/// hold a dead refresh token.
+fn persist_account(account: Option<&auth::Account>) {
+    let _file = SETTINGS_FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(mut value) = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return;
+    };
+    let Some(fields) = value.as_object_mut() else { return };
+    match account.and_then(|account| serde_json::to_value(account).ok()) {
+        Some(account) => fields.insert("account".into(), account),
+        None => fields.remove("account"),
+    };
+    if let Ok(raw) = serde_json::to_string_pretty(&value) {
+        write_settings_file(&raw);
+    }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         #[cfg(target_os = "ios")]
@@ -2127,7 +2236,15 @@ impl App {
         i18n::set(settings.language.lang());
         let (tx, rx) = channel();
         let gateway = settings.has_gate();
+        // Refreshed tokens go to disk from whichever thread refreshed them.
+        let session = Arc::new(auth::Session::new(settings.account.take()).persisting(persist_account));
         let mut app = Self {
+            session,
+            sso: None,
+            sso_asked: String::new(),
+            sso_typed: (String::new(), 0.0),
+            signing_in: None,
+            show_password_form: false,
             logged_in: !settings.base.is_empty(),
             reconnect_at: None,
             reconnect_tries: 0,
@@ -2225,23 +2342,21 @@ impl App {
     }
 
     fn save_settings(&self) {
-        let _ = std::fs::create_dir_all(settings_path().parent().unwrap_or(PathBuf::from(".").as_path()));
-        // Write beside, then rename: a crash mid-write never leaves a broken
-        // file that would forget the login.
-        if let Ok(raw) = serde_json::to_string_pretty(&self.settings) {
-            let path = settings_path();
-            let partial = path.with_extension("json.partial");
-            if std::fs::write(&partial, raw).is_ok() {
-                let _ = std::fs::rename(&partial, &path);
-            }
+        let _file = SETTINGS_FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The account as it is now: a refresh may have rotated its tokens.
+        let settings = Settings { account: self.session.account(), ..self.settings.clone() };
+        if let Ok(raw) = serde_json::to_string_pretty(&settings) {
+            write_settings_file(&raw);
         }
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
+        // With an account the server knows who this is: no password to ask for.
+        let account = self.session.active();
         let missing: Vec<&str> = [
             (self.settings.base.trim().is_empty(), "Server"),
-            (self.settings.user.trim().is_empty(), t(Key::User)),
-            (self.settings.password.is_empty(), t(Key::Password)),
+            (!account && self.settings.user.trim().is_empty(), t(Key::User)),
+            (!account && self.settings.password.is_empty(), t(Key::Password)),
         ]
         .into_iter()
         .filter_map(|(empty, name)| empty.then_some(name))
@@ -2252,7 +2367,7 @@ impl App {
             return;
         }
         self.save_settings();
-        match Client::new(self.settings.clone()) {
+        match Client::with_session(self.settings.clone(), self.session.clone()) {
             Ok(client) => {
                 self.client = Some(Arc::new(client));
                 self.setup_player(ctx);
@@ -2295,6 +2410,16 @@ impl App {
         std::thread::spawn(move || {
             let message = work(client);
             let _ = tx.send(message);
+        });
+    }
+
+    /// Work on a thread that needs no client yet (the login form's questions).
+    fn spawn_free(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Msg + Send + 'static) {
+        let tx = self.tx.clone();
+        self.loading += 1;
+        ctx.request_repaint();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
         });
     }
 
@@ -3403,7 +3528,9 @@ impl App {
                     self.logged_in = false;
                     self.client = None;
                     self.reconnect_at = None;
-                    self.login_error = Some(error);
+                    // With an account it was the gate that refused it, not a header.
+                    let account = self.session.active() && is_rejection(&error);
+                    self.login_error = Some(if account { format!("{}: {error}", t(Key::AccountPrefix)) } else { error });
                 }
                 Msg::LoginFailed(error) => {
                     // Not reachable (no network, VPN off, server restarting):
@@ -3413,6 +3540,7 @@ impl App {
                     self.reconnect_at = Some(ctx.input(|i| i.time) + wait);
                     self.status = Some(i18n::retry_in(human_error(&error), wait));
                 }
+                Msg::Sso(base, sso) => self.sso = Some((base, sso)),
                 Msg::History(recent) => self.recent = recent,
                 Msg::CatalogueArtistPage(id, Ok(page)) => {
                     if matches!(&self.view, View::CatalogueArtist { id: open, .. } if *open == id) {
@@ -4151,15 +4279,8 @@ impl App {
     }
 
     fn login_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Settings {
-            base,
-            user,
-            password,
-            headers,
-            basic_user,
-            basic_password,
-            ..
-        } = &mut self.settings;
+        self.ask_sso(ctx);
+        let offered = self.account_offered();
         let width = LOGIN_WIDTH.min(ui.available_width());
         ui.set_width(width);
         ui.spacing_mut().item_spacing = egui::vec2(SPACE_M, 6.0);
@@ -4181,39 +4302,75 @@ impl App {
 
         let mut submit = false;
         ui.add_space(SPACE_XL);
-        submit |= login_field(ui, "Server", base, false, "https://music.example.org");
+        submit |= login_field(ui, "Server", &mut self.settings.base, false, "https://music.example.org");
+        if offered {
+            // The server has one account for everything: that leads, the
+            // Navidrome password waits folded underneath.
+            ui.add_space(SPACE_S);
+            if self.signing_in.is_some() {
+                waiting_button(ui, t(Key::WaitingForBrowser), ui.available_width());
+                ui.vertical_centered(|ui| {
+                    if quiet_link(ui, t(Key::Cancel)).clicked() {
+                        auth::cancel();
+                        self.signing_in = None;
+                    }
+                });
+            } else if accent_button(ui, None, t(Key::SignInWithAccount), ui.available_width()).clicked() {
+                self.start_sign_in(ctx);
+            }
+            ui.add(egui::Label::new(egui::RichText::new(t(Key::AccountHint)).size(TEXT_SMALL).color(TEXT_WEAK)).wrap());
+            self.login_error_box(ui);
+            ui.add_space(SPACE_L);
+            or_divider(ui);
+            ui.add_space(SPACE_S);
+            if fold_toggle(ui, t(Key::SignInWithPassword), self.show_password_form) {
+                self.show_password_form = !self.show_password_form;
+            }
+            let mut connect = false;
+            if self.show_password_form {
+                ui.add_space(SPACE_S);
+                connect |= self.password_fields(ui);
+                ui.add_space(SPACE_L);
+                connect |= outline_button(ui, t(Key::Connect), ui.available_width()).clicked();
+            }
+            // Return in the server field means the main button.
+            if submit && !self.show_password_form && self.signing_in.is_none() {
+                self.start_sign_in(ctx);
+            }
+            submit = connect || (submit && self.show_password_form);
+        } else {
+            submit |= self.password_fields(ui);
+            self.login_error_box(ui);
+            ui.add_space(SPACE_XL);
+            submit |= accent_button(ui, None, t(Key::Connect), ui.available_width()).clicked();
+        }
+        if submit {
+            // The password form signs in without the account.
+            if self.session.active() {
+                self.session.set(None);
+            }
+            self.logged_in = true;
+            self.trying_new_login = true;
+            self.reconnect_tries = 0;
+            self.connect(ctx);
+        }
+    }
+
+    /// User and password, and the folded gateway: the Navidrome login.
+    /// Returns `true` when Enter was pressed in a field.
+    fn password_fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut submit = false;
+        let Settings { user, password, headers, basic_user, basic_password, .. } = &mut self.settings;
         ui.columns(2, |halves| {
             submit |= login_field(&mut halves[0], t(Key::User), user, false, t(Key::UserHint));
             submit |= login_field(&mut halves[1], t(Key::Password), password, true, "••••••••");
         });
-
         // The gateway is rarely needed, so it stays folded until asked for.
         ui.add_space(SPACE_S);
-        let open = self.show_gateway;
-        let label = ui
-            .painter()
-            .layout_no_wrap("Gateway (optional)".to_owned(), font(TEXT_SMALL), TEXT);
-        let (rect, toggle) = ui.allocate_exact_size(
-            egui::vec2(ICON + SPACE_XS + label.size().x, ICON),
-            egui::Sense::click(),
-        );
-        let color = if open || toggle.hovered() { TEXT } else { TEXT_WEAK };
-        let chevron = rect.left_center() + egui::vec2(ICON / 2.0 - 2.0, 0.0);
-        let (a, b, c) = if open {
-            (egui::vec2(-4.0, -2.0), egui::vec2(0.0, 2.5), egui::vec2(4.0, -2.0))
-        } else {
-            (egui::vec2(-2.0, -4.0), egui::vec2(2.5, 0.0), egui::vec2(-2.0, 4.0))
-        };
-        ui.painter().add(egui::Shape::line(
-            vec![chevron + a, chevron + b, chevron + c],
-            stroke(1.5, color),
-        ));
-        let text_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + ICON + SPACE_XS, rect.top()), rect.max);
-        galley_in(ui.painter(), text_rect, label, color);
-        if toggle.clicked() {
-            self.show_gateway = !open;
+        if fold_toggle(ui, "Gateway (optional)", self.show_gateway) {
+            self.show_gateway = !self.show_gateway;
         }
-        if open {
+        if self.show_gateway {
             ui.add_space(SPACE_XS);
             submit |= header_editor(ui, headers, t(Key::Headers), true);
             ui.add_space(SPACE_S);
@@ -4222,34 +4379,124 @@ impl App {
                 submit |= login_field(&mut halves[1], t(Key::BasicPassword), basic_password, true, "");
             });
         }
-        if let Some(error) = &self.login_error {
-            ui.add_space(SPACE_L);
-            egui::Frame {
-                fill: DANGER.gamma_multiply(0.14),
-                stroke: stroke(1.0, DANGER.gamma_multiply(0.35)),
-                corner_radius: RADIUS_M,
-                inner_margin: egui::Margin::symmetric(12, 8),
-                ..Default::default()
-            }
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = SPACE_XS;
-                ui.add(egui::Label::new(
-                    egui::RichText::new(human_error(error)).font(strong(TEXT_BODY)).color(DANGER),
-                ));
-                ui.add(
-                    egui::Label::new(egui::RichText::new(error.clone()).size(TEXT_SMALL).color(TEXT_WEAK))
-                        .wrap(),
-                );
-            });
+        submit
+    }
+
+    /// Why the last login failed: in words, and the raw text under it.
+    fn login_error_box(&self, ui: &mut egui::Ui) {
+        let Some(error) = &self.login_error else { return };
+        ui.add_space(SPACE_L);
+        egui::Frame {
+            fill: DANGER.gamma_multiply(0.14),
+            stroke: stroke(1.0, DANGER.gamma_multiply(0.35)),
+            corner_radius: RADIUS_M,
+            inner_margin: egui::Margin::symmetric(12, 8),
+            ..Default::default()
         }
-        ui.add_space(SPACE_XL);
-        submit |= accent_button(ui, None, t(Key::Connect), ui.available_width()).clicked();
-        if submit {
-            self.logged_in = true;
-            self.trying_new_login = true;
-            self.reconnect_tries = 0;
-            self.connect(ctx);
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = SPACE_XS;
+            ui.add(egui::Label::new(
+                egui::RichText::new(human_error(error)).font(strong(TEXT_BODY)).color(DANGER),
+            ));
+            ui.add(egui::Label::new(egui::RichText::new(error.clone()).size(TEXT_SMALL).color(TEXT_WEAK)).wrap());
+        });
+    }
+
+    /// Whether the address in the form offers account login (and this device can use it).
+    fn account_offered(&self) -> bool {
+        let base = self.settings.base.trim().trim_end_matches('/');
+        auth::SUPPORTED
+            && self.tv.is_none()
+            && self.sso.as_ref().is_some_and(|(asked, sso)| asked == base && sso.is_some())
+    }
+
+    /// Ask the server in the form whether it offers account login: at once
+    /// for an address filled in already, else once typing paused.
+    fn ask_sso(&mut self, ctx: &egui::Context) {
+        if !auth::SUPPORTED || self.tv.is_some() {
+            return;
+        }
+        let base = self.settings.base.trim().trim_end_matches('/').to_owned();
+        if base == self.sso_asked {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let fresh = self.sso_asked.is_empty() && self.sso_typed.0.is_empty();
+        if !fresh {
+            if self.sso_typed.0 != base {
+                self.sso_typed = (base, now);
+                ctx.request_repaint_after(std::time::Duration::from_millis(700));
+                return;
+            }
+            if now - self.sso_typed.1 < 0.7 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.7 - (now - self.sso_typed.1)));
+                return;
+            }
+        }
+        self.sso_asked = base.clone();
+        self.sso_typed = (base.clone(), now);
+        let host = base.split_once("://").map_or("", |(_, rest)| rest);
+        if !(base.starts_with("https://") || base.starts_with("http://")) || !host.contains('.') {
+            self.sso = Some((base, None));
+            return;
+        }
+        self.spawn_free(ctx, move || {
+            let sso = auth::probe(&base);
+            Msg::Sso(base, sso)
+        });
+    }
+
+    /// Sign in with the server's account in the browser; the outcome comes
+    /// back to `account_events`.
+    fn start_sign_in(&mut self, ctx: &egui::Context) {
+        let base = self.settings.base.trim().trim_end_matches('/').to_owned();
+        let (reply, answer) = channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = reply.send(auth::sign_in(&base));
+            repaint.request_repaint();
+        });
+        self.signing_in = Some(answer);
+        self.login_error = None;
+    }
+
+    /// The account's news: a sign-in came back from the browser, or the
+    /// server refused the refresh token (then it is back to the login, with
+    /// a word why).
+    fn account_events(&mut self, ctx: &egui::Context) {
+        if let Some(answer) = &self.signing_in {
+            match answer.try_recv() {
+                Ok(outcome) => {
+                    self.signing_in = None;
+                    match outcome {
+                        Ok(signed_in) => {
+                            self.session.set(Some(signed_in.account));
+                            // Navidrome's name for the account: `u`, and whose playlists are mine.
+                            self.settings.user = signed_in.user;
+                            self.logged_in = true;
+                            self.trying_new_login = true;
+                            self.reconnect_tries = 0;
+                            self.login_error = None;
+                            // Back from the browser: klang in front again.
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.connect(ctx);
+                        }
+                        Err(auth::Failure::Cancelled) => {}
+                        Err(auth::Failure::Error(error)) => self.login_error = Some(error),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.signing_in = None,
+            }
+        }
+        if self.session.take_expired() {
+            self.logged_in = false;
+            self.client = None;
+            self.reconnect_at = None;
+            self.login_error = Some(t(Key::SessionExpired).to_owned());
+            self.save_settings();
         }
     }
 
@@ -4286,7 +4533,9 @@ impl App {
                     }
                 }
 
-                let playlists = self.playlists.clone();
+                // Others' public playlists are listed on the Playlists page, not here.
+                let me = self.settings.user.clone();
+                let playlists: Vec<Playlist> = self.playlists.iter().filter(|playlist| playlist.is_mine(&me)).cloned().collect();
                 let recent = self.recent.clone();
                 let (ready, view) = (self.ready.playlists, self.view.clone());
                 egui::ScrollArea::vertical()
@@ -4652,7 +4901,23 @@ impl App {
             }
             ui.add_space(SPACE_S);
             ui.separator();
+            if let Some(account) = self.session.account() {
+                let name = if account.name.is_empty() { self.settings.user.clone() } else { account.name };
+                ui.add(egui::Label::new(egui::RichText::new(i18n::signed_in_as(&name)).color(TEXT)).wrap());
+                // The account's name can differ from Navidrome's (jerematix is jeremy there).
+                if !self.settings.user.is_empty() && !self.settings.user.eq_ignore_ascii_case(&name) {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(format!("Navidrome: {}", self.settings.user)).size(TEXT_SMALL).color(TEXT_WEAK),
+                    ));
+                }
+                ui.add_space(SPACE_XS);
+            }
             if quiet_link(ui, t(Key::SignOut)).clicked() {
+                // Signing out of the account forgets its tokens; the password stays as it was.
+                if self.session.active() {
+                    self.session.set(None);
+                    self.save_settings();
+                }
                 self.logged_in = false;
                 self.client = None;
                 close = true;
@@ -5741,9 +6006,9 @@ impl App {
         if self.tv.is_some() { 128.0 } else { 176.0 }
     }
 
+    /// Mine first, then a section per other owner whose playlists are public.
     fn playlist_grid(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let playlists = self.playlists.clone();
-        if playlists.is_empty() {
+        if self.playlists.is_empty() {
             list_state(
                 ui,
                 self.ready.playlists,
@@ -5753,10 +6018,29 @@ impl App {
             );
             return;
         }
+        let (mine, others) = api::by_owner(&self.playlists, &self.settings.user);
+        if !mine.is_empty() {
+            if !others.is_empty() {
+                section_heading(ui, t(Key::MyPlaylists));
+                ui.add_space(SPACE_S);
+            }
+            self.playlist_tiles(ctx, ui, &mine);
+        }
+        for (index, (owner, playlists)) in others.iter().enumerate() {
+            if index > 0 || !mine.is_empty() {
+                ui.add_space(SPACE_XL);
+            }
+            section_heading(ui, &i18n::from_owner(owner));
+            ui.add_space(SPACE_S);
+            self.playlist_tiles(ctx, ui, playlists);
+        }
+    }
+
+    fn playlist_tiles(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, playlists: &[Playlist]) {
         let card = tile_width(ui.available_width(), SPACE_L, self.tile_ideal(), 240.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(SPACE_L, SPACE_XL);
-            for playlist in &playlists {
+            for playlist in playlists {
                 self.ensure_cover(ctx, &playlist.cover_art);
                 let second = i18n::tracks(playlist.song_count);
                 if self.tile(
@@ -6551,6 +6835,7 @@ impl eframe::App for App {
             native_text::begin_frame(ctx, root_view(_frame));
         }
         self.pump(ctx);
+        self.account_events(ctx);
         if self.tv.is_some() {
             tv::fit_zoom(ctx);
             self.tv_input(ctx);

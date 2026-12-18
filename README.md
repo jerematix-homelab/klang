@@ -18,6 +18,8 @@ them. klang sends the proxy's headers itself.
 ## Features
 
 - Albums (a grid of covers), artists, playlists, search as you type
+- Playlists: yours, and the public ones of others on the server, under their
+  owner's name
 - Album, playlist and artist pages; artists lead with their best-known songs
   (the server's top list via Last.fm if configured, else Deezer's charts, else
   what was played most)
@@ -39,6 +41,8 @@ them. klang sends the proxy's headers itself.
 - Two auth layers, because self-hosted servers usually sit behind a proxy:
   Subsonic token auth for Navidrome itself, plus any number of static headers
   (`X-Api-Key`, a Cloudflare Access pair, …) and/or HTTP Basic for the proxy
+- Or one account for both, when the server offers it: sign in in the browser
+  (OpenID Connect, two-factor included) on macOS and the iPhone (see below)
 - Phone layout below 600 pt width: tabs, a mini player, a full-screen player,
   swipes
 - TV layout on Android TV and Fire TV, for the remote alone (see below)
@@ -57,6 +61,9 @@ asks for its own credentials first, unfold **Gateway (optional)** and add them:
 | User / Password | your Navidrome login |
 | Gateway → Headers | name and value, sent on every request to the server; add as many rows as the proxy needs (`X-Api-Key` is only the placeholder) |
 | Gateway → Basic auth | sent as `Authorization: Basic …` when set |
+
+If the server offers account login (see below), the form leads with **Sign in
+with server account** and the password form folds away underneath it.
 
 The gate credentials go to your server only, never to the outside services
 below. Settings are stored in `~/Library/Application Support/klang/settings.json`
@@ -150,6 +157,45 @@ German and English, which is how layout changes are checked without opening a
 window. Against a real server, on request only:
 `KLANG_BASE=… KLANG_USER=… KLANG_PASSWORD=… cargo test live_server -- --ignored`.
 
+## Account login (optional)
+
+Instead of a Navidrome password plus the gate's key, a server can offer one
+account: its gate checks an OpenID Connect token and tells Navidrome who it
+is. klang asks `GET {base}/_gate/sso` (no auth) once the server address is
+filled in; only a 2xx JSON answer with `issuer` and `client_id` shows the
+button. Anything else (404, an HTML page, a timeout) means no account login
+there. Not on Android and Android TV yet: the password form stays there.
+
+| Request | Answer |
+| --- | --- |
+| `GET {base}/_gate/sso` (no auth) | `{"issuer", "client_id", "scope"}`, e.g. `"scope": "openid profile groups offline_access"` |
+| `GET {issuer}/.well-known/openid-configuration` | `authorization_endpoint`, `token_endpoint`, and `issuer` equal to the one above |
+| `GET {base}/_gate/me` with the Bearer token | `{"user": "<Navidrome user>"}` |
+
+The issuer runs Authorization Code with PKCE (S256) and `state` for a public
+client (no secret, `token_endpoint_auth_method: none`), and hands out refresh
+tokens (`offline_access`; rotating them on every refresh is fine). Register
+these redirect URIs:
+
+| Platform | Redirect URI |
+| --- | --- |
+| iPhone | `klang://oauth/callback` (ASWebAuthenticationSession, which reuses Safari's session; no URL scheme is registered for it) |
+| macOS, Linux, Windows | `http://127.0.0.1:53683/callback` (a one-shot listener while the browser is open, 5 minutes at most) |
+
+Signed in, every request to `{base}` carries `Authorization: Bearer <access
+token>`: Subsonic `/rest/*` including streams, downloads and cover art,
+`/klang-requests/*`, `/klang-echo/*` and `/_gate/me`. The gate headers and
+Basic auth are not sent then. klang still sends Subsonic's `u` (the name from
+`/_gate/me`, which may differ from the account's) and `t`/`s` so the URLs keep
+their shape; Navidrome should go by the gate. That name also decides which
+playlists are "mine". A token that runs out within a minute is refreshed
+before it is sent, and a 401 from the gate (`WWW-Authenticate: Bearer
+error="invalid_token"`) gets one refresh and the request once more. A refused
+refresh (`invalid_grant`, or 400/401 from the token endpoint) drops the tokens
+and shows the login with "Please sign in again". The tokens are kept in
+settings.json under `account`, a rotated refresh token at once; signing out
+forgets them.
+
 ## Optional server extensions
 
 klang works with a plain Navidrome. Two optional HTTP services, reachable on
@@ -228,7 +274,11 @@ Subsonic-Server, für macOS, iPhone und Android. Die App spricht Deutsch und
 Englisch und folgt der Systemsprache; in den Einstellungen lässt sich die
 Sprache fest wählen. Zum Verbinden reichen Server-Adresse, Benutzer und
 Passwort; steht ein Reverse-Proxy davor, kommen seine Header oder Basic-Auth
-unter „Gateway (optional)“ dazu. Die optionalen Server-Erweiterungen und das,
+unter „Gateway (optional)“ dazu. Bietet der Server eine Anmeldung mit Konto an
+(`/_gate/sso`, siehe „Account login“), meldet sich klang auf dem Mac und dem
+iPhone im Browser mit diesem einen Konto an, Zwei-Faktor inklusive; Passwort
+und Gateway-Schlüssel braucht es dann nicht. Öffentliche Playlists anderer
+stehen unter „Von …“ bei den Playlists. Die optionalen Server-Erweiterungen und das,
 was die App nach außen schickt, sind oben beschrieben.
 
 ## License

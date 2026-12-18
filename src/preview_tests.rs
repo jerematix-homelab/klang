@@ -120,8 +120,55 @@ fn playlists() -> Vec<Playlist> {
         name: name.into(),
         song_count: count,
         cover_art: format!("cover-{id}"),
+        owner: String::new(),
     })
     .collect()
+}
+
+/// Julia's view of the server: two of her own, Jeremy's public ones, one of Zoe's.
+fn shared_playlists() -> Vec<Playlist> {
+    [
+        ("p-11", "Yoga am Morgen", 21, "julia"),
+        ("p-12", "Lieblingslieder 2026", 74, "Julia"),
+        ("p-1", "Fahrrad", 42, "jeremy"),
+        ("p-2", "Küche & Sonntag", 118, "jeremy"),
+        ("p-3", "Nachts wach", 27, "jeremy"),
+        ("p-5", "Regen in Hamburg", 63, "jeremy"),
+        ("p-13", "Roadtrip Süden", 35, "zoe"),
+    ]
+    .into_iter()
+    .map(|(id, name, count, owner)| Playlist {
+        id: id.into(),
+        name: name.into(),
+        song_count: count,
+        cover_art: format!("cover-{id}"),
+        owner: owner.into(),
+    })
+    .collect()
+}
+
+impl Shot {
+    /// The login of a server that offers account login (`/_gate/sso`).
+    fn account_login(&mut self, size: egui::Vec2) -> &mut App {
+        let app = self.scene(size);
+        app.logged_in = false;
+        app.sso = Some((app.settings.base.clone(), Some(crate::auth::Sso {
+            issuer: "https://auth.example.org".into(),
+            client_id: "klang".into(),
+            scope: "openid profile groups offline_access".into(),
+        })));
+        app
+    }
+
+    /// Signed in with the server account as Julia.
+    fn as_julia(&mut self) {
+        self.app.settings.user = "julia".into();
+        self.app.session = Arc::new(crate::auth::Session::new(Some(crate::auth::Account {
+            name: "Julia".into(),
+            expires_at: crate::auth::now() + 3600,
+            ..Default::default()
+        })));
+    }
 }
 
 /// A synthetic band photo: a stage-lit backdrop with a figure in silhouette.
@@ -297,6 +344,12 @@ impl Shot {
             status: None,
             login_error: None,
             show_gateway: false,
+            session: Arc::new(crate::auth::Session::new(None)),
+            sso: None,
+            sso_asked: String::new(),
+            sso_typed: (String::new(), 0.0),
+            signing_in: None,
+            show_password_form: false,
             ready: Ready::SETTLED,
             stream_pending: false,
             autoplay: None,
@@ -549,6 +602,13 @@ impl Shot {
         app.status = Some("Server 0.58.0".into());
         app.login_error = None;
         app.show_gateway = false;
+        // The fixture server was asked already and offers no account login.
+        app.session = Arc::new(crate::auth::Session::new(None));
+        app.sso_asked = app.settings.base.clone();
+        app.sso = Some((app.settings.base.clone(), None));
+        app.signing_in = None;
+        app.show_password_form = false;
+        app.settings.user.clear();
         app.back.clear();
         app.forward.clear();
         app.hearts.clear();
@@ -643,6 +703,17 @@ fn preview_login_and_albums() {
         Some("ping: Wrong username or password. Bitte Server, Benutzer und Passwort prüfen.".to_owned());
     shot.shot("02-login-error-min", None);
 
+    // The server offers account login: its button leads, the password waits folded.
+    shot.account_login(FULL);
+    shot.shot("01c-login-account", None);
+    let (_keep, waiting) = channel();
+    shot.account_login(FULL).signing_in = Some(waiting);
+    shot.shot("01d-login-account-waiting", None);
+    let app = shot.account_login(FULL);
+    app.show_password_form = true;
+    app.login_error = Some(crate::i18n::t(Key::SessionExpired).to_owned());
+    shot.shot("01e-login-account-expired-password", None);
+
     shot.scene(FULL).ready.albums = false;
     shot.shot("03-albums-loading", None);
     shot.scene(FULL);
@@ -696,6 +767,15 @@ fn preview_browse() {
     shot.app.playlists = playlists;
     shot.app.view = View::Playlists;
     shot.shot("09-playlists", None);
+
+    // Others' public playlists: a section per owner; the sidebar lists only mine.
+    shot.scene(FULL);
+    let shared = shared_playlists();
+    shot.covers(&ids(&playlist_ids(&shared)));
+    shot.app.playlists = shared;
+    shot.app.view = View::Playlists;
+    shot.as_julia();
+    shot.shot("09b-playlists-others", None);
 
     shot.scene(FULL);
     shot.app.artists = artists();
@@ -1017,6 +1097,17 @@ fn preview_phone() {
     app.logged_in = false;
     shot.shot("35-phone-login", None);
 
+    shot.account_login(PHONE);
+    shot.shot("35b-phone-login-account", None);
+
+    shot.scene(PHONE);
+    let shared = shared_playlists();
+    shot.covers(&ids(&playlist_ids(&shared)));
+    shot.app.playlists = shared;
+    shot.app.view = View::Playlists;
+    shot.as_julia();
+    shot.shot("36b-phone-playlists-others", None);
+
     shot.scene(PHONE);
     shot.covers(&ids(&album_ids(&all)));
     shot.app.albums = all.clone();
@@ -1092,6 +1183,16 @@ fn preview_english() {
     shot.scene(PHONE);
     shot.app.settings_open = true;
     shot.shot("46-en-phone-settings", None);
+
+    shot.scene(PHONE);
+    shot.app.settings_open = true;
+    shot.as_julia();
+    shot.app.settings.user = "jules".into();
+    shot.shot("46b-en-phone-settings-account", None);
+
+    let app = shot.account_login(PHONE);
+    app.show_password_form = true;
+    shot.shot("40b-en-phone-login-account", None);
 
     shot.scene(PHONE);
     shot.app.search = "milky chance".into();
