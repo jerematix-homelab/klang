@@ -1583,6 +1583,8 @@ enum Msg {
     /// A cover the server was too busy for (or the connection dropped): asked
     /// again in a while, not remembered as missing.
     CoverLater(String),
+    /// All songs of an artist's albums, by artist id, to shuffle.
+    ArtistSongs(String, Result<Vec<Song>, String>),
     Error(String),
 }
 
@@ -2182,6 +2184,8 @@ struct App {
     /// The query the catalogue and podcasts were last searched for: typing
     /// searches only the library, Return everything.
     searched: String,
+    /// The artist (id) whose songs are being gathered to play shuffled.
+    artist_shuffle: Option<String>,
     /// The song whose stalled download was already reported.
     stall_told: Option<String>,
     tx: Sender<Msg>,
@@ -2457,6 +2461,7 @@ impl App {
             cover_retry_at: HashMap::new(),
             cover_queue: Arc::default(),
             searched: String::new(),
+            artist_shuffle: None,
             stall_told: None,
             tx,
             rx,
@@ -4059,6 +4064,22 @@ impl App {
                     // Leave it pending so the tile is not requested again every frame,
                     // and remember it as failed so it stops pulsing.
                     self.failed_covers.insert(id);
+                }
+                Msg::ArtistSongs(artist, found) => {
+                    // Only what was asked for last (a second tap elsewhere wins).
+                    if self.artist_shuffle.as_deref() != Some(artist.as_str()) {
+                        continue;
+                    }
+                    self.artist_shuffle = None;
+                    match found {
+                        Ok(songs) if !songs.is_empty() => {
+                            diag::note(format!("shuffle the artist: {} songs", songs.len()));
+                            self.learn_hearts(&songs);
+                            self.shuffle_play(ctx, &songs);
+                        }
+                        Ok(_) => self.status = Some(t(Key::NoArtistSongs).into()),
+                        Err(error) => self.status = Some(error),
+                    }
                 }
                 Msg::CoverLater(id) => {
                     // Not "none": asked for again in a while, if it is still on screen.
@@ -5851,6 +5872,8 @@ impl App {
                 p.galley(egui::pos2(left, y), count, TEXT_WEAK);
             }
         }
+        ui.add_space(SPACE_L);
+        self.artist_shuffle_button(ctx, ui, artist);
         ui.add_space(SPACE_XL);
         // Their best-known songs first, as a short list to play from.
         // Until they are known, placeholder rows keep their place, so the
@@ -5875,6 +5898,32 @@ impl App {
         // On an artist's own page the year says more than their name again.
         self.album_tiles(ctx, ui, &albums, true);
         self.artist_catalogue_more(ctx, ui, name, &albums);
+    }
+
+    /// "Zufällig abspielen" on an artist's page, as on Spotify: every song of
+    /// every album and single of theirs in the library, shuffled, as one queue.
+    fn artist_shuffle_button(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, artist: &Artist) {
+        if self.artist_shuffle.as_deref() == Some(artist.id.as_str()) {
+            waiting_button(ui, t(Key::GatheringSongs), 220.0);
+            return;
+        }
+        if accent_button(ui, Some(Icon::Shuffle), t(Key::ShuffleArtist), 220.0).clicked() {
+            self.shuffle_artist(ctx, artist);
+        }
+    }
+
+    /// Gather the artist's songs from the server; they play shuffled when they arrive.
+    fn shuffle_artist(&mut self, ctx: &egui::Context, artist: &Artist) {
+        if artist.id.is_empty() {
+            return;
+        }
+        if self.client.is_none() {
+            self.status = Some(t(Key::NotConnected).into());
+            return;
+        }
+        self.artist_shuffle = Some(artist.id.clone());
+        let id = artist.id.clone();
+        self.spawn(ctx, move |client| Msg::ArtistSongs(id.clone(), client.artist_songs(&id)));
     }
 
     /// Every song of the catalogue album is in the library already.

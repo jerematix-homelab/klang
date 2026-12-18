@@ -9,7 +9,7 @@
 //! Or, when the server offers it, one account for both: an OpenID Connect
 //! sign-in whose Bearer token goes on every request (see `auth`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -671,6 +671,40 @@ impl Client {
     pub fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>, String> {
         let root = self.request("getArtist", &[("id", artist_id.to_string())])?;
         Ok(albums_from(root.pointer("/artist/album")))
+    }
+
+    /// Every song on the artist's albums in the library, albums and singles
+    /// alike, album by album; a few albums are asked for at once. An album
+    /// that does not answer is left out, unless none does.
+    pub fn artist_songs(&self, artist_id: &str) -> Result<Vec<Song>, String> {
+        let albums = self.artist_albums(artist_id)?;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found: Vec<Mutex<Option<Result<Vec<Song>, String>>>> = albums.iter().map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..albums.len().min(4) {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(album) = albums.get(index) else { break };
+                    *found[index].lock().unwrap() = Some(self.album(&album.id).map(|(_, songs)| songs));
+                });
+            }
+        });
+        let mut songs: Vec<Song> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut first_error = None;
+        for result in found.into_iter().filter_map(|slot| slot.into_inner().unwrap()) {
+            match result {
+                Ok(album) => songs.extend(album.into_iter().filter(|song| seen.insert(song.id.clone()))),
+                Err(error) => {
+                    crate::diag::note(format!("artist songs: an album failed: {error}"));
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) if songs.is_empty() => Err(error),
+            _ => Ok(songs),
+        }
     }
 
     pub fn album(&self, album_id: &str) -> Result<(Album, Vec<Song>), String> {
@@ -2101,5 +2135,32 @@ mod stream_tests {
         fetch.join().unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert!(dropped.progress().2);
+    }
+
+    /// The artist's shuffle gathers every song of every album of theirs,
+    /// once each; an album that fails is left out.
+    #[test]
+    fn artist_songs_come_from_every_album() {
+        let base = serve(Arc::new(|request: &Request| {
+            let id = request.query("id").unwrap_or_default();
+            match request.path() {
+                "/rest/getArtist.view" => Response::json(
+                    r#"{"subsonic-response":{"status":"ok","artist":{"id":"ar-1","album":[{"id":"al-1"},{"id":"al-2"},{"id":"al-3"},{"id":"al-4"},{"id":"al-5"}]}}}"#,
+                ),
+                "/rest/getAlbum.view" if id == "al-4" => Response::new(500, "broken"),
+                "/rest/getAlbum.view" => {
+                    // al-5 is a single that is also on al-1.
+                    let songs = match id.as_str() {
+                        "al-5" => r#"[{"id":"al-1-s1","title":"Single"}]"#.to_owned(),
+                        _ => format!(r#"[{{"id":"{id}-s1","title":"One"}},{{"id":"{id}-s2","title":"Two"}}]"#),
+                    };
+                    Response::json(&format!(r#"{{"subsonic-response":{{"status":"ok","album":{{"id":"{id}","song":{songs}}}}}}}"#))
+                }
+                _ => Response::new(404, ""),
+            }
+        }));
+        let songs = client(base).artist_songs("ar-1").unwrap();
+        let ids: Vec<&str> = songs.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(ids, ["al-1-s1", "al-1-s2", "al-2-s1", "al-2-s2", "al-3-s1", "al-3-s2"]);
     }
 }

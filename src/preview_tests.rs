@@ -347,6 +347,7 @@ impl Shot {
             cover_retry_at: HashMap::new(),
             cover_queue: Arc::default(),
             searched: String::new(),
+            artist_shuffle: None,
             stall_told: None,
             tx,
             rx,
@@ -635,6 +636,7 @@ impl Shot {
         app.queue_source.clear();
         app.artist_albums.clear();
         app.artist_top.clear();
+        app.artist_shuffle = None;
         app.searched.clear();
         app.podcast_hits.clear();
         app.loading = 0;
@@ -1721,6 +1723,16 @@ fn test_client(base: String) -> Arc<Client> {
     Arc::new(Client::new(Settings { base, user: "julia".into(), password: "x".into(), ..Default::default() }).unwrap())
 }
 
+/// Pump the app until `done` holds (the server's answers come on threads).
+fn pump_until(app: &mut App, ctx: &egui::Context, what: &str, done: impl Fn(&App) -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done(app) {
+        assert!(std::time::Instant::now() < until, "timed out waiting for {what}");
+        app.pump(ctx);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// At Julia's first start klang asked for 321 covers within two seconds;
 /// Navidrome answered most "429 Too Many Requests", and klang kept each of
 /// those on disk as "this album has no cover", for a week. Now a few go at
@@ -1926,6 +1938,82 @@ fn search_shows_music_before_new_podcasts() {
         app.search_sections(),
         vec![SearchSection::Artists, SearchSection::Albums, SearchSection::Songs, SearchSection::MoreOnReturn]
     );
+}
+
+/// "Zufällig abspielen" on an artist's page: every song of every album and
+/// single of theirs, shuffled, as one queue.
+#[test]
+fn artist_shuffle_plays_all_their_songs() {
+    use crate::test_http::{serve, Request, Response};
+    let base = serve(Arc::new(|request: &Request| {
+        let id = request.query("id").unwrap_or_default();
+        match request.path() {
+            "/rest/getArtist.view" => {
+                Response::json(r#"{"subsonic-response":{"status":"ok","artist":{"id":"a-1","album":[{"id":"al-1"},{"id":"al-2"},{"id":"al-3"}]}}}"#)
+            }
+            "/rest/getAlbum.view" => Response::json(&format!(
+                r#"{{"subsonic-response":{{"status":"ok","album":{{"id":"{id}","song":[{{"id":"{id}-s1","title":"One","duration":200}},{{"id":"{id}-s2","title":"Two","duration":200}}]}}}}}}"#
+            )),
+            // Nothing is ever played here: the song stays "loading".
+            _ => {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                Response::new(404, "")
+            }
+        }
+    }));
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    let ctx = shot.ctx.clone();
+    let app = &mut shot.app;
+    let artist = artists()[0].clone();
+
+    // Without a connection it says so instead of waiting forever.
+    app.client = None;
+    app.shuffle_artist(&ctx, &artist);
+    assert_eq!(app.artist_shuffle, None);
+    assert_eq!(app.status.as_deref(), Some(t(Key::NotConnected)));
+
+    app.status = None;
+    app.client = Some(test_client(base));
+    app.shuffle_artist(&ctx, &artist);
+    assert_eq!(app.artist_shuffle.as_deref(), Some("a-1"));
+    pump_until(app, &ctx, "the artist's songs", |app| app.artist_shuffle.is_none());
+    assert_eq!(app.status, None);
+    assert!(app.shuffle);
+    let mut queued: Vec<&str> = app.queue.iter().map(|song| song.id.as_str()).collect();
+    queued.sort();
+    assert_eq!(queued, ["al-1-s1", "al-1-s2", "al-2-s1", "al-2-s2", "al-3-s1", "al-3-s2"]);
+    let now = app.now_playing.clone().expect("one of them plays");
+    assert_eq!(app.queue[0].id, now.id, "the queue starts with the song that plays");
+    assert!(app.stream_pending);
+    app.player.stop();
+}
+
+/// The artist page with its shuffle button, and while it gathers the songs.
+#[test]
+fn preview_artist_shuffle() {
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    let band = artists()[0].clone();
+    shot.covers(&ids(&album_ids(&library())));
+    shot.photos(&[band.clone()], 1);
+    shot.app.artists = artists();
+    shot.app.view = View::ArtistAlbums { id: band.id.clone(), name: band.name.clone() };
+    shot.app.back = vec![View::Artists];
+    shot.app.artist_albums = library()[..4].to_vec();
+    shot.app.artist_top = tracks().into_iter().take(5).collect();
+    shot.shot("49-phone-artist-shuffle", None);
+    shot.app.artist_shuffle = Some(band.id.clone());
+    shot.shot("49b-phone-artist-shuffle-gathering", None);
+
+    shot.scene(FULL);
+    shot.covers(&ids(&album_ids(&library())));
+    shot.photos(&[band.clone()], 1);
+    shot.app.artists = artists();
+    shot.app.view = View::ArtistAlbums { id: band.id.clone(), name: band.name.clone() };
+    shot.app.artist_albums = library()[..4].to_vec();
+    shot.app.artist_top = tracks().into_iter().take(5).collect();
+    shot.shot("49c-artist-shuffle", None);
 }
 
 /// The log, for "it does not play" without a cable to the phone.
