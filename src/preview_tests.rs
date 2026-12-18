@@ -344,6 +344,8 @@ impl Shot {
             tints: HashMap::new(),
             pending_covers: HashSet::new(),
             failed_covers: HashSet::new(),
+            cover_retry_at: HashMap::new(),
+            cover_queue: Arc::default(),
             stall_told: None,
             tx,
             rx,
@@ -1709,6 +1711,122 @@ fn skipping_on_the_speaker_shows_the_song_at_once() {
 }
 
 // Julia's first start (18 Dec 2026): covers, the search, the artist's shuffle.
+
+fn test_client(base: String) -> Arc<Client> {
+    Arc::new(Client::new(Settings { base, user: "julia".into(), password: "x".into(), ..Default::default() }).unwrap())
+}
+
+/// At Julia's first start klang asked for 321 covers within two seconds;
+/// Navidrome answered most "429 Too Many Requests", and klang kept each of
+/// those on disk as "this album has no cover", for a week. Now a few go at
+/// a time, a busy server is asked again after a pause, and only a real
+/// "there is none" is remembered.
+#[test]
+fn covers_come_a_few_at_a_time_and_a_busy_server_is_asked_again() {
+    use crate::test_http::{serve, Request, Response};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let busy_answers = 8;
+    let (inflight, peak, served, asked_known) =
+        (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let png = cover_png(3);
+    let base = {
+        let (inflight, peak, served, asked_known) = (inflight.clone(), peak.clone(), served.clone(), asked_known.clone());
+        serve(Arc::new(move |request: &Request| {
+            let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let id = request.query("id").unwrap_or_default();
+            let response = if id == "known-none" {
+                asked_known.fetch_add(1, Ordering::SeqCst);
+                Response::new(404, "")
+            } else if id == "missing" {
+                Response::new(404, "Artwork not found")
+            } else if served.fetch_add(1, Ordering::SeqCst) < busy_answers {
+                Response::new(429, "Request throttle capacity exceeded")
+            } else {
+                Response::new(200, png.clone())
+            };
+            inflight.fetch_sub(1, Ordering::SeqCst);
+            response
+        }))
+    };
+    let client = test_client(base);
+    let dir = std::env::temp_dir().join(format!("klang-cover-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // An empty file is what a 429 left behind before: asked again.
+    std::fs::write(dir.join("old-empty"), b"").unwrap();
+    // A real "none" from today: not asked again.
+    std::fs::write(dir.join("known-none"), NO_COVER).unwrap();
+
+    let mut ids: Vec<String> = (0..30).map(|i| format!("c-{i}")).collect();
+    ids.extend(["missing", "old-empty", "known-none"].map(String::from));
+    let queue = Arc::new(CoverQueue::default());
+    let (tx, rx) = channel();
+    for id in &ids {
+        let (client, tx, id, path) = (client.clone(), tx.clone(), id.clone(), dir.join(id));
+        queue.push(move |queue| {
+            let message = fetch_cover(&client, queue, &id, &path);
+            let _ = tx.send((id, message));
+        });
+    }
+    let mut results = HashMap::new();
+    for _ in &ids {
+        let (id, message) = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("every cover gets an answer");
+        let kind = match message {
+            Msg::CoverImage(..) => "image",
+            Msg::CoverFailed(_) => "none",
+            Msg::CoverLater(_) => "later",
+            _ => "other",
+        };
+        results.insert(id, kind);
+    }
+
+    assert!(peak.load(Ordering::SeqCst) <= COVER_FETCHERS, "{} covers at once", peak.load(Ordering::SeqCst));
+    assert!(queue.peak() <= COVER_FETCHERS);
+    assert!(served.load(Ordering::SeqCst) > busy_answers, "the busy answers were asked again");
+    for i in 0..30 {
+        let id = format!("c-{i}");
+        assert_eq!(results[&id], "image", "{id} after the server was busy");
+        let kept = std::fs::read(dir.join(&id)).unwrap();
+        assert!(decode_cover(&kept).is_some(), "{id}: the picture is kept, not \"none\"");
+    }
+    assert_eq!(results["old-empty"], "image", "an empty file from a 429 is asked again");
+    assert_eq!(results["missing"], "none");
+    assert_eq!(std::fs::read(dir.join("missing")).unwrap(), NO_COVER, "a real \"none\" is remembered");
+    assert_eq!(results["known-none"], "none");
+    assert_eq!(asked_known.load(Ordering::SeqCst), 0, "a fresh \"none\" is not asked again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cover the server stayed too busy for is not "none": the tile asks
+/// again after a while, and not every frame before that.
+#[test]
+fn a_cover_the_server_was_too_busy_for_is_asked_again_later() {
+    use crate::test_http::{serve, Request, Response};
+    let mut shot = Shot::new(FULL);
+    shot.scene(FULL);
+    let ctx = shot.ctx.clone();
+    let app = &mut shot.app;
+    // Busy for good: the job that starts below backs off and gives up, writing nothing.
+    app.client = Some(test_client(serve(Arc::new(|_: &Request| Response::new(503, "busy")))));
+    app.pending_covers.insert("cover-x".into());
+    app.loading = 1;
+    let _ = app.tx.send(Msg::CoverLater("cover-x".into()));
+    app.pump(&ctx);
+    assert!(!app.pending_covers.contains("cover-x"));
+    assert!(!app.failed_covers.contains("cover-x"), "busy is not \"none\"");
+    assert!(app.cover_retry_at.contains_key("cover-x"));
+
+    app.ensure_cover(&ctx, "cover-x");
+    assert!(!app.pending_covers.contains("cover-x"), "asked again at once");
+    assert_eq!(app.loading, 0);
+
+    app.cover_retry_at.insert("cover-x".into(), -1.0);
+    app.ensure_cover(&ctx, "cover-x");
+    assert!(app.pending_covers.contains("cover-x"), "asked again once the pause is over");
+    assert!(!app.cover_retry_at.contains_key("cover-x"));
+}
 
 /// The log, for "it does not play" without a cable to the phone.
 #[test]

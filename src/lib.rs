@@ -1548,6 +1548,9 @@ enum Msg {
     CoverImage(String, egui::ColorImage, Option<egui::Color32>),
     /// A cover could not be fetched; its tile keeps the placeholder, no error shown.
     CoverFailed(String),
+    /// A cover the server was too busy for (or the connection dropped): asked
+    /// again in a while, not remembered as missing.
+    CoverLater(String),
     Error(String),
 }
 
@@ -2140,6 +2143,10 @@ struct App {
     pending_covers: HashSet<String>,
     /// Covers the server could not deliver; they keep a still placeholder.
     failed_covers: HashSet<String>,
+    /// Covers to ask for again from then on (the server was busy).
+    cover_retry_at: HashMap<String, f64>,
+    /// Covers are fetched a few at a time (see `CoverQueue`).
+    cover_queue: Arc<CoverQueue>,
     /// The song whose stalled download was already reported.
     stall_told: Option<String>,
     tx: Sender<Msg>,
@@ -2412,6 +2419,8 @@ impl App {
             tints: HashMap::new(),
             pending_covers: HashSet::new(),
             failed_covers: HashSet::new(),
+            cover_retry_at: HashMap::new(),
+            cover_queue: Arc::default(),
             stall_told: None,
             tx,
             rx,
@@ -3584,52 +3593,23 @@ impl App {
         {
             return;
         }
+        // The server was busy for it a moment ago: later.
+        if let Some(at) = self.cover_retry_at.get(cover_id) {
+            if ctx.input(|i| i.time) < *at {
+                return;
+            }
+            self.cover_retry_at.remove(cover_id);
+        }
+        let Some(client) = self.client.clone() else { return };
         self.pending_covers.insert(cover_id.to_string());
         let id = cover_id.to_string();
         let cached = picture_cache_path(&self.settings.base, &id);
-        self.spawn(ctx, move |client| {
-            // Pictures are kept on disk, so artists and covers show at once on
-            // the next start and offline. A miss is remembered for a week.
-            if let Ok(meta) = std::fs::metadata(&cached) {
-                if meta.len() > 0 {
-                    if let Ok(bytes) = std::fs::read(&cached) {
-                        return cover_msg(id, &bytes);
-                    }
-                } else if meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age.as_secs() < 7 * 24 * 3600) {
-                    return Msg::CoverFailed(id);
-                }
-            }
-            // "cat:" and "artist:" keys are pictures from outside the server.
-            let fetched = if let Some(url) = id.strip_prefix(URL_PICTURE) {
-                client.picture(url)
-            } else if let Some(rest) = id.strip_prefix(CATALOGUE) {
-                let (artist, album) = rest.split_once(SEP).unwrap_or((rest, ""));
-                client.catalogue_cover(artist, album)
-            } else if let Some(rest) = id.strip_prefix(ARTIST_IMAGE) {
-                let (artist_id, name) = rest.split_once(SEP).unwrap_or((rest, ""));
-                client.artist_image(artist_id, name)
-            } else {
-                client.cover(&id, 400)
-            };
-            let _ = std::fs::create_dir_all(cached.parent().unwrap_or(std::path::Path::new(".")));
-            match fetched {
-                Ok(bytes) => {
-                    let partial = cached.with_extension("partial");
-                    if std::fs::write(&partial, &bytes).is_ok() {
-                        let _ = std::fs::rename(&partial, &cached);
-                    }
-                    cover_msg(id, &bytes)
-                }
-                Err(error) => {
-                    // Only "there is none" is worth remembering, not a dropped connection.
-                    let lower = error.to_lowercase();
-                    let network = ["connect", "timed out", "sending request", "http 5", "dns", "decoding"].iter().any(|hint| lower.contains(hint));
-                    if !network {
-                        let _ = std::fs::write(&cached, b"");
-                    }
-                    Msg::CoverFailed(id)
-                }
-            }
+        let (tx, repaint) = (self.tx.clone(), ctx.clone());
+        self.loading += 1;
+        ctx.request_repaint();
+        self.cover_queue.push(move |queue| {
+            let _ = tx.send(fetch_cover(&client, queue, &id, &cached));
+            repaint.request_repaint();
         });
     }
 
@@ -4009,6 +3989,12 @@ impl App {
                     // Leave it pending so the tile is not requested again every frame,
                     // and remember it as failed so it stops pulsing.
                     self.failed_covers.insert(id);
+                }
+                Msg::CoverLater(id) => {
+                    // Not "none": asked for again in a while, if it is still on screen.
+                    self.pending_covers.remove(&id);
+                    self.cover_retry_at.insert(id, ctx.input(|i| i.time) + COVER_RETRY_SECONDS);
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(COVER_RETRY_SECONDS));
                 }
                 Msg::Error(error) => {
                     self.status = Some(error);
@@ -7287,6 +7273,169 @@ impl Covers {
         });
         self.missed.take().into_iter().collect()
     }
+}
+
+/// Covers come from the server a few at a time. Navidrome draws pictures
+/// for about 20 requests at once, keeps 100 more waiting and answers the
+/// rest "429 Too Many Requests"; klang asked for every cover of a page at
+/// once (321 at Julia's first start), and each 429 was then kept on disk as
+/// "this album has no cover" for a week.
+const COVER_FETCHERS: usize = 5;
+/// Tries per cover while the server is busy, before it waits for the next look.
+const COVER_TRIES: u32 = 4;
+/// A cover the server was too busy for is asked for again after this long.
+const COVER_RETRY_SECONDS: f64 = 30.0;
+/// What a cover file holds when there is no cover (kept for a week). An
+/// empty file meant that before, also after a 429: those are asked again.
+const NO_COVER: &[u8] = b"klang:no-cover";
+
+type CoverJob = Box<dyn FnOnce(&CoverQueue) + Send>;
+
+#[derive(Default)]
+struct CoverQueue {
+    state: std::sync::Mutex<CoverJobs>,
+}
+
+#[derive(Default)]
+struct CoverJobs {
+    /// Newest last, and taken from there: the covers on screen now go first.
+    waiting: Vec<CoverJob>,
+    running: usize,
+    /// The server asked for a break: no cover is asked for before then.
+    calm_until: Option<std::time::Instant>,
+    /// The most fetches that ran at once.
+    #[cfg(test)]
+    peak: usize,
+}
+
+impl CoverQueue {
+    fn push(self: &Arc<Self>, job: impl FnOnce(&CoverQueue) + Send + 'static) {
+        let mut state = self.state.lock().unwrap();
+        state.waiting.push(Box::new(job));
+        if state.running < COVER_FETCHERS {
+            state.running += 1;
+            #[cfg(test)]
+            {
+                state.peak = state.peak.max(state.running);
+            }
+            let queue = self.clone();
+            std::thread::spawn(move || queue.work());
+        }
+    }
+
+    fn work(self: Arc<Self>) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap();
+                match state.waiting.pop() {
+                    Some(job) => job,
+                    None => {
+                        state.running -= 1;
+                        return;
+                    }
+                }
+            };
+            job(&self);
+        }
+    }
+
+    /// Wait out a break the server asked for.
+    fn calm(&self) {
+        loop {
+            let until = self.state.lock().unwrap().calm_until;
+            match until.map(|until| until.saturating_duration_since(std::time::Instant::now())) {
+                Some(left) if !left.is_zero() => std::thread::sleep(left),
+                _ => return,
+            }
+        }
+    }
+
+    /// The server was busy (try `attempt`): everyone waits a little, longer each time.
+    fn back_off(&self, attempt: u32, why: &str) {
+        let pause = std::time::Duration::from_millis(500 << attempt.min(4));
+        let mut state = self.state.lock().unwrap();
+        let now = std::time::Instant::now();
+        if state.calm_until.is_none_or(|until| until <= now) {
+            diag::note(format!("covers: {why}, all wait {:.1} s", pause.as_secs_f32()));
+        }
+        state.calm_until = Some(state.calm_until.map_or(now + pause, |until| until.max(now + pause)));
+    }
+
+    #[cfg(test)]
+    fn peak(&self) -> usize {
+        self.state.lock().unwrap().peak
+    }
+}
+
+/// Whether a failed picture may well come on the next try: the server was
+/// busy (429) or broke (5xx), or the connection did. Not "there is none".
+fn cover_error_passes(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    ["http 429", "http 408", "http 5", "http 401", "connect", "timed out", "timeout", "sending request", "dns", "decoding", "body"]
+        .iter()
+        .any(|hint| lower.contains(hint))
+}
+
+/// A picture for the app: from disk when it was fetched before, else from
+/// the server (or the catalogue for "cat:", "artist:" and URL keys). Only
+/// "there is none" is remembered; a busy server is asked again.
+fn fetch_cover(client: &Client, queue: &CoverQueue, id: &str, cached: &std::path::Path) -> Msg {
+    if let Ok(bytes) = std::fs::read(cached) {
+        if bytes == NO_COVER {
+            let fresh = std::fs::metadata(cached)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age.as_secs() < 7 * 24 * 3600);
+            if fresh {
+                return Msg::CoverFailed(id.to_owned());
+            }
+        } else if !bytes.is_empty() {
+            return cover_msg(id.to_owned(), &bytes);
+        }
+    }
+    for attempt in 0..COVER_TRIES {
+        queue.calm();
+        // "cat:" and "artist:" keys are pictures from outside the server.
+        let fetched = if let Some(url) = id.strip_prefix(URL_PICTURE) {
+            client.picture(url)
+        } else if let Some(rest) = id.strip_prefix(CATALOGUE) {
+            let (artist, album) = rest.split_once(SEP).unwrap_or((rest, ""));
+            client.catalogue_cover(artist, album)
+        } else if let Some(rest) = id.strip_prefix(ARTIST_IMAGE) {
+            let (artist_id, name) = rest.split_once(SEP).unwrap_or((rest, ""));
+            client.artist_image(artist_id, name)
+        } else {
+            client.cover(id, 400)
+        };
+        let _ = std::fs::create_dir_all(cached.parent().unwrap_or(std::path::Path::new(".")));
+        match fetched {
+            Ok(bytes) => {
+                // Only a picture is kept: an answer that is none (a Subsonic
+                // error comes as "200 OK") counts as "no cover", for a week.
+                let message = cover_msg(id.to_owned(), &bytes);
+                let picture = matches!(message, Msg::CoverImage(..));
+                if !picture {
+                    diag::note(format!("no cover: {} bytes that are no picture", bytes.len()));
+                }
+                let keep: &[u8] = if picture { &bytes } else { NO_COVER };
+                let partial = cached.with_extension("partial");
+                if std::fs::write(&partial, keep).is_ok() {
+                    let _ = std::fs::rename(&partial, cached);
+                }
+                return message;
+            }
+            Err(error) if cover_error_passes(&error) => {
+                queue.back_off(attempt, &diag::clean(&error));
+            }
+            Err(error) => {
+                diag::note(format!("no cover: {}", diag::clean(&error)));
+                let _ = std::fs::write(cached, NO_COVER);
+                return Msg::CoverFailed(id.to_owned());
+            }
+        }
+    }
+    Msg::CoverLater(id.to_owned())
 }
 
 /// A cover's pixels, scaled down if huge, and its average colour.
