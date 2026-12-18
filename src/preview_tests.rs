@@ -344,6 +344,7 @@ impl Shot {
             tints: HashMap::new(),
             pending_covers: HashSet::new(),
             failed_covers: HashSet::new(),
+            stall_told: None,
             tx,
             rx,
             player: Player::spawn(),
@@ -1705,4 +1706,38 @@ fn skipping_on_the_speaker_shows_the_song_at_once() {
     let artist = song("s9", "Stolen Dance", "Milky Chance", "Sadnecessary", 9, 300);
     pump(app, &artist, 1_000);
     assert_eq!(shown(app), "s9");
+}
+
+// Julia's first start (18 Dec 2026): covers, the search, the artist's shuffle.
+
+/// The log, for "it does not play" without a cable to the phone.
+#[test]
+fn preview_log() {
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    diag::note("klang 0.3.0 starts");
+    diag::note("play \"Sway\" (mf-1a2b3c)");
+    diag::note("stream mf-1a2b3c: 24 pieces, 23 MB in 6.8 s");
+    shot.app.view = View::Log;
+    shot.app.back = vec![View::Albums];
+    shot.shot("50-phone-log", None);
+}
+
+/// A song picked without a connection says so, once, and starts when the
+/// connection is back; it used to wait in silence.
+#[test]
+fn a_song_picked_without_a_connection_says_so() {
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    let ctx = shot.ctx.clone();
+    let app = &mut shot.app;
+    app.client = None;
+    let picked = tracks()[0].clone();
+    app.play(&ctx, &picked);
+    assert_eq!(app.status.as_deref(), Some(t(Key::NotConnected)));
+    assert!(app.stream_pending, "it still starts once the server is back");
+    assert_eq!(app.now_playing.as_ref().map(|song| song.id.as_str()), Some(picked.id.as_str()));
+    app.status = None;
+    app.start_when_ready(&ctx);
+    assert_eq!(app.status, None, "said once");
 }

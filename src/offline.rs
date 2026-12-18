@@ -141,9 +141,15 @@ impl Offline {
             };
             self.changed();
             let path = self.dir.join(file_name(&song.id));
+            crate::diag::note(format!("offline: fetch \"{}\" ({})", song.title, crate::diag::short(&song.id)));
+            let began = std::time::Instant::now();
             let result = client.download_file(&song.id, &path);
             let mut state = self.state.lock().unwrap();
             state.current = None;
+            match &result {
+                Ok(bytes) => crate::diag::note(format!("offline: \"{}\" on the device, {} KB in {:.1} s", song.title, bytes / 1024, began.elapsed().as_secs_f32())),
+                Err(error) => crate::diag::note(format!("offline: \"{}\" failed: {error}", song.title)),
+            }
             match result {
                 Ok(bytes) => {
                     let added = std::time::SystemTime::now()

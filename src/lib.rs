@@ -8,6 +8,7 @@
 //! never blocks.
 
 mod api;
+mod diag;
 mod auth;
 mod i18n;
 #[cfg(target_os = "ios")]
@@ -21,6 +22,8 @@ mod tv;
 
 #[cfg(test)]
 mod preview_tests;
+#[cfg(test)]
+mod test_http;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -815,6 +818,10 @@ const STREAM_CACHE: usize = 4;
 /// Seconds of a song that have to be in before it starts.
 const HEAD_START: u64 = 8;
 
+
+/// How long a song may wait for data before the listener hears why.
+const STALL_NOTICE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Status questions to a speaker in a row without an answer before this
 /// device stops waiting for it (about ten seconds at one every three).
 const GIVE_UP_AFTER: u32 = 3;
@@ -1471,6 +1478,8 @@ enum View {
     Playlist { id: String, name: String },
     /// A podcast's episodes, by its feed.
     Podcast { feed: String, title: String },
+    /// What loading and playing did lately (see `diag`), to read or copy.
+    Log,
 }
 
 enum Msg {
@@ -1899,6 +1908,27 @@ fn with_activity<T>(
     result.ok()
 }
 
+/// Put `text` on the system clipboard (egui's own reaches no clipboard on the iPhone).
+fn copy_text(ctx: &egui::Context, text: String) {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        let _ = ctx;
+        let c = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
+        unsafe {
+            let board: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
+            if board.is_null() {
+                return;
+            }
+            let string: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()];
+            let _: () = msg_send![board, setString: string];
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    ctx.copy_text(text);
+}
+
 /// The text on the system clipboard, if there is any (ClipboardManager over JNI).
 #[cfg(target_os = "android")]
 fn system_clipboard() -> Option<String> {
@@ -2110,6 +2140,8 @@ struct App {
     pending_covers: HashSet<String>,
     /// Covers the server could not deliver; they keep a still placeholder.
     failed_covers: HashSet<String>,
+    /// The song whose stalled download was already reported.
+    stall_told: Option<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     player: Player,
@@ -2282,6 +2314,10 @@ impl App {
         let mut settings = settings;
         settings.migrate();
         i18n::set(settings.language.lang());
+        if let Some(path) = diag::default_path(DATA_DIR.get().cloned()) {
+            diag::open(path);
+        }
+        diag::note(format!("klang {} starts", env!("CARGO_PKG_VERSION")));
         let (tx, rx) = channel();
         let gateway = settings.has_gate();
         // Refreshed tokens go to disk from whichever thread refreshed them.
@@ -2376,6 +2412,7 @@ impl App {
             tints: HashMap::new(),
             pending_covers: HashSet::new(),
             failed_covers: HashSet::new(),
+            stall_told: None,
             tx,
             rx,
             player: Player::spawn(),
@@ -3085,6 +3122,32 @@ impl App {
         ui.add(egui::Label::new(egui::RichText::new(i18n::lyrics_from(&words.source)).size(TEXT_SMALL).color(TEXT_WEAK)));
     }
 
+    /// The log (see `diag`): newest first, with a button to copy all of it.
+    fn log_view(&mut self, _ctx: &egui::Context, ui: &mut egui::Ui) {
+        view_heading(ui, t(Key::Log), None);
+        ui.add(egui::Label::new(egui::RichText::new(t(Key::LogHint)).size(TEXT_SMALL).color(TEXT_WEAK)).wrap());
+        #[cfg(target_os = "ios")]
+        ui.add(egui::Label::new(egui::RichText::new(t(Key::LogInFiles)).size(TEXT_SMALL).color(TEXT_WEAK)).wrap());
+        #[cfg(not(target_os = "ios"))]
+        if let Some(path) = diag::path() {
+            ui.add(egui::Label::new(egui::RichText::new(path.display().to_string()).size(TEXT_SMALL).color(TEXT_WEAK)).wrap());
+        }
+        ui.add_space(SPACE_M);
+        let lines = diag::lines();
+        if accent_button(ui, None, t(Key::Copy), 140.0).clicked() {
+            copy_text(ui.ctx(), lines.join("\n"));
+            self.notice = Some(t(Key::Copied).into());
+        }
+        ui.add_space(SPACE_L);
+        if lines.is_empty() {
+            ui.add(egui::Label::new(egui::RichText::new(t(Key::LogEmpty)).color(TEXT_WEAK)));
+            return;
+        }
+        for line in lines.iter().rev() {
+            ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(TEXT_SMALL - 1.0).color(TEXT_WEAK)).wrap());
+        }
+    }
+
     fn downloads_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let songs = self.offline.songs();
         view_heading(ui, t(Key::OnThisDevice), Some(songs.len().to_string()));
@@ -3156,12 +3219,14 @@ impl App {
         // Every start is a new play to count, a replay of the same song too.
         self.announced = None;
         self.scrobbled = None;
+        self.stall_told = None;
+        diag::note(format!("play \"{}\" ({})", song.title, diag::short(&song.id)));
         // The old song stops the moment a new one is picked, not when the new
         // one has loaded enough to start.
         self.player.stop();
-        self.prefetch(ctx, song);
+        self.prefetch(ctx, song, true);
         self.stream_pending = true;
-        self.start_when_ready();
+        self.start_when_ready(ctx);
     }
 
     /// The download of a song, if one is running or done.
@@ -3172,10 +3237,22 @@ impl App {
             .map(|(_, download)| download.clone())
     }
 
-    /// Start downloading a song; a no-op when it is already loading or loaded.
-    fn prefetch(&mut self, ctx: &egui::Context, song: &Song) {
-        if self.download_of(&song.id).is_some() {
-            return;
+    /// Start downloading a song; a no-op when it is already loading or
+    /// loaded. `play`: it is played now, all of it is fetched; otherwise
+    /// (the first song of a list just opened, in case it is played) only its
+    /// first seconds come, and the rest once it is played: opening an album
+    /// fetched its whole first song before, 24 MB for a FLAC.
+    fn prefetch(&mut self, ctx: &egui::Context, song: &Song, play: bool) {
+        if let Some(download) = self.download_of(&song.id) {
+            // A fetch ahead that broke off (or was dropped) starts over when played.
+            if play && download.progress().3.is_some() {
+                self.streams.retain(|(id, _)| *id != song.id);
+            } else {
+                if play {
+                    download.want();
+                }
+                return;
+            }
         }
         // On the device: read the file, no network needed.
         if let Some(path) = self.offline.file(&song.id) {
@@ -3198,14 +3275,18 @@ impl App {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let download = Download::new();
+        let download = if play { Download::new() } else { Download::ahead() };
         self.streams.push((song.id.clone(), download.clone()));
-        // Keep a few; never drop the one playing.
+        // Keep a few; never drop the one playing. One dropped before it was
+        // ever played stops loading.
         while self.streams.len() > STREAM_CACHE {
             let playing = self.now_playing.as_ref().map(|now| now.id.clone());
             match self.streams.iter().position(|(id, _)| Some(id) != playing.as_ref()) {
                 Some(index) => {
-                    self.streams.remove(index);
+                    let (_, dropped) = self.streams.remove(index);
+                    if !dropped.is_wanted() {
+                        dropped.cancel();
+                    }
                 }
                 None => break,
             }
@@ -3218,9 +3299,9 @@ impl App {
         });
     }
 
-    /// The pending song starts once 30 seconds of it have arrived (judged by
-    /// its length and file size), or the whole file, whichever comes first.
-    fn start_when_ready(&mut self) {
+    /// The pending song starts once its first seconds have arrived (judged
+    /// by its length and file size), or the whole file, whichever comes first.
+    fn start_when_ready(&mut self, ctx: &egui::Context) {
         if !self.stream_pending {
             return;
         }
@@ -3229,10 +3310,21 @@ impl App {
             return;
         };
         let Some(download) = self.download_of(&song.id) else {
+            // Nothing loads it (it was dropped, or there was no connection
+            // when it was picked): load it now. Without a connection the
+            // listener hears so, once, and it starts when the server is back.
+            // It used to wait here in silence.
+            self.prefetch(ctx, &song, true);
+            if self.download_of(&song.id).is_none() && self.stall_told.as_deref() != Some(song.id.as_str()) {
+                self.stall_told = Some(song.id.clone());
+                diag::note(format!("\"{}\" waits: no connection to the server", song.title));
+                self.status = Some(t(Key::NotConnected).into());
+            }
             return;
         };
         let (have, total, done, error) = download.progress();
         if let Some(error) = error {
+            diag::note(format!("\"{}\" did not load: {error}", song.title));
             self.status = Some(error);
             self.streams.retain(|(id, _)| *id != song.id);
             if !self.player.state().active {
@@ -3250,10 +3342,36 @@ impl App {
             _ => 512 * 1024,
         };
         if done || have >= enough {
+            diag::note(format!("\"{}\": {} KB in, to the player", song.title, have / 1024));
             let item = self.item_of(&song);
             self.player.play(download, item, from);
             self.stream_pending = false;
             self.start_at = None;
+        }
+    }
+
+    /// While the playing (or picked) song waits for data: once its download
+    /// has not moved for a while, say so, once, instead of a silent wait.
+    fn watch_stall(&mut self) {
+        let Some(song) = self.now_playing.clone() else { return };
+        if self.stall_told.as_deref() == Some(song.id.as_str()) {
+            return;
+        }
+        let Some((still, trouble)) = self.download_of(&song.id).and_then(|download| download.stalled()) else { return };
+        if still >= STALL_NOTICE {
+            self.stall_told = Some(song.id.clone());
+            let why = trouble.map(|why| diag::clean(&why)).unwrap_or_default();
+            diag::note(format!("\"{}\" waits for data since {} s {why}", song.title, still.as_secs()));
+            self.status = Some(i18n::server_slow(if why.is_empty() { "" } else { human_error(&why) }));
+        }
+    }
+
+    /// A song the player could not play is said, not silently skipped.
+    fn take_player_failure(&mut self) {
+        if let Some(failure) = self.player.take_failure() {
+            let undecodable = matches!(failure.why, player::FailureKind::Undecodable(_));
+            self.status = Some(i18n::cannot_play(&failure.title, undecodable));
+            self.stream_pending = false;
         }
     }
 
@@ -3528,6 +3646,7 @@ impl App {
             View::Search => "search".to_owned(),
             View::Favorites => "favorites".to_owned(),
             View::Downloads => "downloads".to_owned(),
+            View::Log => "log".to_owned(),
             View::Lyrics => "lyrics".to_owned(),
             View::CatalogueArtist { id, .. } => format!("catalogue-artist:{id}"),
             View::CatalogueAlbum { id, .. } => format!("catalogue-album:{id}"),
@@ -3830,7 +3949,7 @@ impl App {
                         song.cover_art = album.cover_art.clone();
                     }
                     if let Some(first) = songs.first() {
-                        self.prefetch(ctx, first);
+                        self.prefetch(ctx, first, false);
                     }
                     self.album = Some(album);
                     self.songs = songs;
@@ -3851,7 +3970,7 @@ impl App {
                 Msg::PlaylistTracks(songs) => {
                     self.learn_hearts(&songs);
                     if let Some(first) = songs.first() {
-                        self.prefetch(ctx, first);
+                        self.prefetch(ctx, first, false);
                     }
                     self.songs = songs;
                     self.ready.songs = true;
@@ -3861,7 +3980,7 @@ impl App {
                     self.hearts = songs.iter().map(|song| song.id.clone()).collect();
                     if matches!(self.view, View::Favorites) {
                         if let Some(first) = songs.first() {
-                            self.prefetch(ctx, first);
+                            self.prefetch(ctx, first, false);
                         }
                         self.songs = songs;
                         self.ready.songs = true;
@@ -5003,6 +5122,10 @@ impl App {
                 }
                 ui.add_space(SPACE_XS);
             }
+            if quiet_link(ui, t(Key::Log)).clicked() {
+                self.navigate(ctx, View::Log);
+                close = true;
+            }
             if quiet_link(ui, t(Key::SignOut)).clicked() {
                 // Signing out of the account forgets its tokens; the password stays as it was.
                 if self.session.active() {
@@ -5577,6 +5700,7 @@ impl App {
                 self.search_view(ctx, ui);
             }
             View::Downloads => self.downloads_view(ctx, ui),
+            View::Log => self.log_view(ctx, ui),
             View::Lyrics => self.lyrics_view(ctx, ui),
             View::CatalogueArtist { .. } => self.catalogue_artist_view(ctx, ui),
             View::CatalogueAlbum { .. } => self.catalogue_album_view(ctx, ui),
@@ -7022,12 +7146,16 @@ impl eframe::App for App {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.3 - (now - typed)));
             }
         }
-        // A song waiting for its first half minute starts as soon as it is in.
+        // A song waiting for its first seconds starts as soon as they are in.
         if self.stream_pending {
-            self.start_when_ready();
+            self.start_when_ready(ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        self.take_player_failure();
         self.playback = Playback::of(&self.player, self.stream_pending);
+        if self.playback.loading {
+            self.watch_stall();
+        }
         if self.casting.is_some() {
             self.follow_speaker(ctx);
         } else if self.extensions.echo && !self.playback.active && !self.stream_pending {

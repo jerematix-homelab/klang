@@ -884,10 +884,16 @@ impl Client {
     /// limit each: a connection that breaks or hangs (Wi-Fi to mobile data in
     /// the car, a tunnel) costs one retry, not the song. Servers without
     /// ranges (transcoding) send it whole in one long request. Gives up after
-    /// five minutes without progress.
+    /// five minutes without progress. A download only fetched ahead (not
+    /// played yet) stops after its first two pieces and goes on once it is
+    /// played; dropped unplayed, it ends there.
     pub fn stream_into(&self, song_id: &str, into: &crate::player::Download) {
         use std::io::Read;
         const PIECE: u64 = 1 << 20;
+        const AHEAD: u64 = 2 * PIECE;
+        let short = crate::diag::short(song_id);
+        let began = std::time::Instant::now();
+        crate::diag::note(format!("stream {short}: start{}", if into.is_wanted() { "" } else { " (ahead)" }));
         let url = self.url("stream", &[("id", song_id.to_string())]);
         let mut have: u64 = 0;
         let mut total: Option<u64> = None;
@@ -897,11 +903,24 @@ impl Client {
         let mut last_error = String::new();
         let mut progress_at = std::time::Instant::now();
         loop {
+            if !whole && have >= AHEAD && !into.is_wanted() && total.is_none_or(|total| have < total) {
+                crate::diag::note(format!("stream {short}: first {} KB in, waits to be played", have / 1024));
+                if !into.wait_until_wanted() {
+                    crate::diag::note(format!("stream {short}: dropped unplayed"));
+                    into.finish(Some("cancelled".into()));
+                    return;
+                }
+                crate::diag::note(format!("stream {short}: played, fetches the rest"));
+                progress_at = std::time::Instant::now();
+            }
             if failures > 0 {
                 if progress_at.elapsed() > Duration::from_secs(300) {
+                    crate::diag::note(format!("stream {short}: gives up after 5 min without data: {last_error}"));
                     into.finish(Some(last_error));
                     return;
                 }
+                into.trouble(&last_error);
+                crate::diag::note(format!("stream {short}: try {} after: {last_error}", failures + 1));
                 std::thread::sleep(Duration::from_secs((1u64 << failures.min(3)).min(8)));
             }
             let mut request = self.http.get(&url);
@@ -920,12 +939,14 @@ impl Client {
             };
             let status = response.status();
             if status.as_u16() == 416 && total.is_some_and(|t| have >= t) {
+                crate::diag::note(format!("stream {short}: done, {} KB in {:.1} s", have / 1024, began.elapsed().as_secs_f32()));
                 into.finish(None);
                 return;
             }
             if !status.is_success() {
                 last_error = format!("stream: HTTP {status}");
                 if status.is_client_error() && ![408, 429].contains(&status.as_u16()) {
+                    crate::diag::note(format!("stream {short}: fails: {last_error}"));
                     into.finish(Some(last_error));
                     return;
                 }
@@ -985,6 +1006,7 @@ impl Client {
             }
             let complete = if ranged { total.is_none_or(|total| have >= total) } else { true };
             if complete {
+                crate::diag::note(format!("stream {short}: done, {} KB in {:.1} s", have / 1024, began.elapsed().as_secs_f32()));
                 into.finish(None);
                 return;
             }
@@ -2016,5 +2038,68 @@ mod live_album_tests {
             eprintln!("{here:>2}/{:<2} {}", tracks.len(), album.title);
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use crate::player::Download;
+    use crate::test_http::{serve, Request, Response};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn client(base: String) -> Client {
+        Client::new(Settings { base, user: "julia".into(), password: "x".into(), ..Default::default() }).unwrap()
+    }
+
+    fn wait(what: &str, check: impl Fn() -> bool) {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !check() {
+            assert!(std::time::Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Opening an album fetched its whole first song in case it was played:
+    /// 24 MB of FLAC for a look at Neurotica on Julia's phone. Fetched ahead,
+    /// a song now stops after its first two pieces; played, the rest comes;
+    /// dropped unplayed, the fetch ends.
+    #[test]
+    fn a_song_fetched_ahead_stops_after_its_first_seconds() {
+        let file: Arc<Vec<u8>> = Arc::new((0..5_000_000u32).map(|i| (i % 251) as u8).collect());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (served, counted) = (file.clone(), requests.clone());
+        let base = serve(Arc::new(move |request: &Request| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Response::ranged(request, &served)
+        }));
+        let client = Arc::new(client(base));
+
+        let ahead = Download::ahead();
+        let (into, by) = (ahead.clone(), client.clone());
+        let fetch = std::thread::spawn(move || by.stream_into("song", &into));
+        wait("the first seconds", || ahead.progress().0 >= 2 << 20);
+        std::thread::sleep(Duration::from_millis(300));
+        let (have, total, done, _) = ahead.progress();
+        assert_eq!((have, total, done), (2 << 20, Some(5_000_000), false), "fetched on past the first two pieces");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        // Played: the rest comes, and the file is whole.
+        ahead.want();
+        wait("the rest", || ahead.progress().2);
+        fetch.join().unwrap();
+        let (have, _, _, error) = ahead.progress();
+        assert_eq!((have, error), (5_000_000, None));
+
+        // Dropped before it was played: the fetch ends there.
+        requests.store(0, Ordering::SeqCst);
+        let dropped = Download::ahead();
+        let (into, by) = (dropped.clone(), client.clone());
+        let fetch = std::thread::spawn(move || by.stream_into("other", &into));
+        wait("the first seconds", || dropped.progress().0 >= 2 << 20);
+        dropped.cancel();
+        fetch.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(dropped.progress().2);
     }
 }

@@ -251,6 +251,14 @@ pub enum Key {
     BrowserFailed,
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     AccountTimeout,
+    Log,
+    LogHint,
+    LogEmpty,
+    Copy,
+    Copied,
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    LogInFiles,
+    NotConnected,
 }
 
 /// The text for `key` in the current language.
@@ -418,6 +426,13 @@ fn german(key: Key) -> &'static str {
         BrowserDone => "Angemeldet. Zurück zu klang.",
         BrowserFailed => "Anmeldung abgebrochen. Zurück zu klang.",
         AccountTimeout => "Keine Antwort aus dem Browser (5 Minuten)",
+        Log => "Protokoll",
+        LogHint => "Was beim Laden und Abspielen passiert ist, Zeiten in UTC. Wenn etwas nicht geht: kopieren und mitschicken.",
+        LogEmpty => "Noch nichts protokolliert.",
+        Copy => "Kopieren",
+        Copied => "Protokoll kopiert",
+        LogInFiles => "Auch in der Dateien-App: Auf meinem iPhone › klang › klang-log.txt",
+        NotConnected => "Keine Verbindung zum Server",
     }
 }
 
@@ -578,6 +593,13 @@ fn english(key: Key) -> &'static str {
         BrowserDone => "Signed in. Back to klang.",
         BrowserFailed => "Sign-in cancelled. Back to klang.",
         AccountTimeout => "No answer from the browser within 5 minutes",
+        Log => "Log",
+        LogHint => "What loading and playing did, times in UTC. When something doesn't work: copy it and send it along.",
+        LogEmpty => "Nothing logged yet.",
+        Copy => "Copy",
+        Copied => "Log copied",
+        LogInFiles => "Also in the Files app: On My iPhone › klang › klang-log.txt",
+        NotConnected => "No connection to the server",
     }
 }
 
@@ -665,6 +687,22 @@ pub fn playing_on(speaker: &str) -> String {
 
 pub fn sending_to(speaker: &str) -> String {
     if de() { format!("Schicke an {speaker} …") } else { format!("Sending to {speaker} …") }
+}
+
+/// A song the player could not play, and why.
+pub fn cannot_play(title: &str, undecodable: bool) -> String {
+    match (de(), undecodable) {
+        (true, true) => format!("„{title}“ lässt sich nicht abspielen (Format oder kaputte Datei)"),
+        (true, false) => format!("„{title}“: kein Audio-Ausgang frei, nochmal auf Play tippen"),
+        (false, true) => format!("Can't play “{title}” (format or broken file)"),
+        (false, false) => format!("“{title}”: no audio output free, tap play again"),
+    }
+}
+
+/// The song's download has not moved for a while; it keeps trying.
+pub fn server_slow(why: &str) -> String {
+    let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
+    if de() { format!("Der Server liefert gerade nichts, klang versucht es weiter{why}") } else { format!("The server sends nothing right now, klang keeps trying{why}") }
 }
 
 /// The speaker played to the end, or was stopped there.
