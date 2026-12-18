@@ -84,7 +84,13 @@ iPhone (needs Xcode, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`
 ./scripts/make-ios.sh sim        # Simulator build: target/ios/sim/klang.app
 ./scripts/make-ios.sh device     # a device build; needs KLANG_IOS_IDENTITY and KLANG_IOS_PROFILE
 ./scripts/install-iphone.sh      # build, sign with your Apple ID in Xcode (xcodegen) and install
+./scripts/release-ios.sh "what to test"   # TestFlight: archive, upload, groups, beta review
 ```
+
+`release-ios.sh` uses the shared `testflight` tool on Jeremy's Mac (App Store
+Connect team API key, skill "testflight"); no Xcode sign-in. App Store Connect
+assigns the build number; bump `MARKETING_VERSION` in `ios/project.yml` for a
+new version.
 
 Android (sideloaded APK; needs the Android SDK and NDK, `cargo install cargo-apk`
 and `rustup target add aarch64-linux-android`):

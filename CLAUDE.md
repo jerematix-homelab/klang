@@ -17,3 +17,10 @@ started still plays, stop it at once (kill the process you started).
 
 `src/preview_tests.rs` renders screenshots without any audio output; prefer it
 for layout checks.
+
+## TestFlight
+
+`scripts/release-ios.sh "what to test"` builds, uploads and hands the build to
+the TestFlight groups (Julia is in "Familie extern"). It uses the App Store
+Connect API key through the `testflight` skill; never ask Jeremy to sign in to
+Xcode for it, and never print the key.
