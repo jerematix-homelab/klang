@@ -223,6 +223,7 @@ pub enum Key {
     PlayOnSpeakerAlexa,
     ThisPhone,
     ThisComputer,
+    BackHere,
     NoSpeakers,
     SignInFirst,
     PlaySomethingFirst,
@@ -396,6 +397,7 @@ fn german(key: Key) -> &'static str {
         PlayOnSpeakerAlexa => "Auf Lautsprecher abspielen (Alexa, …)",
         ThisPhone => "Dieses Handy",
         ThisComputer => "Dieser Computer",
+        BackHere => "Spielt wieder hier",
         NoSpeakers => "Der Server kennt noch keine Lautsprecher.",
         SignInFirst => "Erst anmelden",
         PlaySomethingFirst => "Erst etwas abspielen, dann auf einen Lautsprecher schicken",
@@ -555,6 +557,7 @@ fn english(key: Key) -> &'static str {
         PlayOnSpeakerAlexa => "Play on a speaker (Alexa, …)",
         ThisPhone => "This phone",
         ThisComputer => "This computer",
+        BackHere => "Playing here again",
         NoSpeakers => "The server knows no speakers yet.",
         SignInFirst => "Sign in first",
         PlaySomethingFirst => "Play something first, then send it to a speaker",
@@ -662,6 +665,16 @@ pub fn playing_on(speaker: &str) -> String {
 
 pub fn sending_to(speaker: &str) -> String {
     if de() { format!("Schicke an {speaker} …") } else { format!("Sending to {speaker} …") }
+}
+
+/// The speaker played to the end, or was stopped there.
+pub fn speaker_stopped(speaker: &str) -> String {
+    if de() { format!("{speaker} spielt nichts mehr") } else { format!("{speaker} stopped playing") }
+}
+
+/// The speaker (or the server in front of it) no longer answers.
+pub fn speaker_lost(speaker: &str) -> String {
+    if de() { format!("{speaker} antwortet nicht mehr") } else { format!("{speaker} stopped answering") }
 }
 
 pub fn connected(version: &str) -> String {

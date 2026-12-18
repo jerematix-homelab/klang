@@ -321,6 +321,13 @@ impl Shot {
             echo_paused: false,
             echo_now: None,
             echo_poll_at: 0.0,
+            cast_at: 0.0,
+            echo_failures: 0,
+            echo_released: None,
+            start_at: None,
+            echo_wanted: None,
+            echo_first: None,
+            echo_settle_until: 0.0,
             notice: None,
             notice_at: None,
             typed_at: None,
@@ -1513,4 +1520,189 @@ fn store_screenshots() {
             shot.shot(&format!("store-{tag}-{name}"), None);
         }
     }
+}
+
+/// Away from home, with music still on the Echo there: "this phone" takes it
+/// back for good, and a speaker that stops answering or only "plays" in the
+/// server's memory is let go by itself. No network: no client, no cast.
+#[test]
+fn speakers_let_go_of_the_phone() {
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    let ctx = shot.ctx.clone();
+    let app = &mut shot.app;
+    app.client = None;
+    let echo = Speaker { id: "echo-kitchen".into(), name: "Küche".into(), kind: "alexa".into() };
+    let playing = song("s1", "Stolen Dance", "Milky Chance", "Sadnecessary", 1, 300);
+    let session = |position: u64, on: bool| vec![(echo.clone(), playing.clone(), position, on)];
+    let follow = |app: &mut App| {
+        app.casting = Some(echo.clone());
+        app.now_playing = Some(playing.clone());
+        app.echo_paused = false;
+        app.echo_now = Some(("s1".into(), 60_000, ctx.input(|i| i.time)));
+        app.playback.position_ms = 60_000;
+    };
+    let pump = |app: &mut App, message: Msg| {
+        app.tx.send(message).unwrap();
+        app.pump(&ctx);
+    };
+
+    // A few unanswered questions are a hiccup; then the phone stops waiting,
+    // and play here goes on from where the Echo was.
+    follow(app);
+    for _ in 1..GIVE_UP_AFTER {
+        pump(app, Msg::EchoStatus(Err("timed out".into())));
+    }
+    assert!(app.casting.is_some());
+    pump(app, Msg::EchoStatus(Err("timed out".into())));
+    assert!(app.casting.is_none());
+    assert_eq!(app.start_at, Some(("s1".into(), 60)));
+    assert_eq!(app.notice.as_deref(), Some("Küche antwortet nicht mehr"));
+
+    // Ten minutes into a five-minute song: the Echo went offline, it does not play.
+    app.start_at = None;
+    follow(app);
+    pump(app, Msg::EchoStatus(Ok(Some((playing.clone(), 600_000, true)))));
+    assert!(app.casting.is_none());
+    pump(app, Msg::EchoSessions(session(600_000, true)));
+    assert!(app.casting.is_none(), "a stale session is not followed");
+
+    // Right after sending, the Echo is still starting: idle is no reason to leave.
+    follow(app);
+    app.echo_now = None;
+    app.cast_at = ctx.input(|i| i.time);
+    pump(app, Msg::EchoStatus(Ok(None)));
+    assert!(app.casting.is_some());
+
+    // "This phone": the song goes on here, at the Echo's position.
+    follow(app);
+    app.take_back(&ctx);
+    assert!(app.casting.is_none());
+    assert_eq!(app.start_at, Some(("s1".into(), 60)));
+    assert!(app.stream_pending, "the song starts here");
+    app.stream_pending = false;
+
+    // The Echo did not hear the pause and plays on: not followed again...
+    pump(app, Msg::EchoSessions(session(70_000, true)));
+    assert!(app.casting.is_none());
+    // ...until it was quiet once; after that it counts as any speaker.
+    pump(app, Msg::EchoSessions(session(70_000, false)));
+    assert_eq!(app.echo_released, None);
+    pump(app, Msg::EchoSessions(session(80_000, true)));
+    assert_eq!(app.casting.as_ref().map(|speaker| speaker.id.as_str()), Some("echo-kitchen"));
+}
+
+/// A song picked while an Echo plays shows at once (loading) and stays,
+/// although the Echo reports the song before for the seconds Alexa takes to
+/// start it; a pause from here is not undone by a report from before it.
+#[test]
+fn a_song_picked_for_the_speaker_shows_at_once() {
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    let ctx = shot.ctx.clone();
+    let app = &mut shot.app;
+    app.client = None;
+    let echo = Speaker { id: "alle_alexen".into(), name: "Alle Alexen".into(), kind: "alexa".into() };
+    let before = song("s1", "Stolen Dance", "Milky Chance", "Sadnecessary", 1, 300);
+    let picked = song("s2", "Flashed Junk Mind", "Milky Chance", "Sadnecessary", 2, 240);
+    let next = song("s3", "Down by the River", "Milky Chance", "Sadnecessary", 3, 240);
+    app.casting = Some(echo);
+    app.now_playing = Some(before.clone());
+    app.echo_now = Some(("s1".into(), 60_000, 0.0));
+    let pump = |app: &mut App, message: Msg| {
+        app.tx.send(message).unwrap();
+        app.pump(&ctx);
+    };
+    let shown = |app: &App| app.now_playing.as_ref().map(|song| song.id.clone()).unwrap_or_default();
+
+    app.play(&ctx, &picked);
+    assert_eq!(shown(app), "s2");
+    app.follow_speaker(&ctx);
+    assert!(app.playback.loading && !app.playback.playing, "the pick shows as loading");
+
+    // Alexa has not started it yet: the old song is reported, the pick stays.
+    pump(app, Msg::EchoStatus(Ok(Some((before.clone(), 63_000, true)))));
+    assert_eq!(shown(app), "s2");
+    pump(app, Msg::EchoStatus(Ok(None)));
+    assert!(app.casting.is_some(), "a gap between the songs does not end the cast");
+
+    // Now it plays there: from here on the speaker's reports count again.
+    pump(app, Msg::EchoStatus(Ok(Some((picked.clone(), 1_000, true)))));
+    app.follow_speaker(&ctx);
+    assert!(!app.playback.loading && app.playback.playing);
+    pump(app, Msg::EchoStatus(Ok(Some((next.clone(), 0, true)))));
+    assert_eq!(shown(app), "s3", "the Echo moved on by itself");
+
+    // Pause here: a report from just before the pause does not undo it.
+    app.toggle_play(&ctx);
+    assert!(app.echo_paused);
+    pump(app, Msg::EchoStatus(Ok(Some((next.clone(), 2_000, true)))));
+    assert!(app.echo_paused, "the pause showed as playing again");
+
+    // Past the wait the speaker counts again, whatever it says.
+    app.echo_settle_until = 0.0;
+    pump(app, Msg::EchoStatus(Ok(Some((next, 3_000, true)))));
+    assert!(!app.echo_paused);
+}
+
+/// Next and previous on the speaker show the song they go to at once
+/// (loading), not the old one for the seconds Alexa takes to skip.
+#[test]
+fn skipping_on_the_speaker_shows_the_song_at_once() {
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    let ctx = shot.ctx.clone();
+    let app = &mut shot.app;
+    app.client = None;
+    let songs: Vec<Song> = (1..=3).map(|n| song(&format!("s{n}"), &format!("Song {n}"), "Milky Chance", "Sadnecessary", n, 240)).collect();
+    app.queue = songs.clone();
+    app.casting = Some(Speaker { id: "alle_alexen".into(), name: "Alle Alexen".into(), kind: "alexa".into() });
+    let pump = |app: &mut App, song: &Song, position: u64| {
+        app.tx.send(Msg::EchoStatus(Ok(Some((song.clone(), position, true))))).unwrap();
+        app.pump(&ctx);
+    };
+    let shown = |app: &App| app.now_playing.as_ref().map(|song| song.id.clone()).unwrap_or_default();
+
+    app.play(&ctx, &songs[0]);
+    pump(app, &songs[0], 1_000);
+
+    // Next: song 2 at once, loading, although the Echo still reports song 1.
+    app.step(&ctx, 1);
+    assert_eq!(shown(app), "s2");
+    app.follow_speaker(&ctx);
+    assert!(app.playback.loading && app.playback.position_ms == 0);
+    pump(app, &songs[0], 3_000);
+    assert_eq!(shown(app), "s2");
+    pump(app, &songs[1], 500);
+    app.follow_speaker(&ctx);
+    assert!(!app.playback.loading && app.playback.playing);
+
+    // Previous: song 1 at once.
+    app.step(&ctx, -1);
+    assert_eq!(shown(app), "s1");
+    pump(app, &songs[1], 4_000);
+    assert_eq!(shown(app), "s1");
+    pump(app, &songs[0], 200);
+    app.follow_speaker(&ctx);
+    assert!(!app.playback.loading);
+
+    // Previous on the first song sent starts it over: same song, from 0.
+    app.step(&ctx, -1);
+    assert_eq!(shown(app), "s1");
+    app.follow_speaker(&ctx);
+    assert!(app.playback.position_ms < 1_000 && !app.playback.loading);
+
+    // Past the end of the app's queue the Echo goes on with the artist:
+    // loading until it says which song.
+    app.echo_settle_until = 0.0;
+    pump(app, &songs[2], 230_000);
+    app.step(&ctx, 1);
+    assert_eq!(shown(app), "s3");
+    app.follow_speaker(&ctx);
+    assert!(app.playback.loading);
+    pump(app, &songs[2], 236_000);
+    assert!(app.echo_wanted.is_some(), "still the old song");
+    let artist = song("s9", "Stolen Dance", "Milky Chance", "Sadnecessary", 9, 300);
+    pump(app, &artist, 1_000);
+    assert_eq!(shown(app), "s9");
 }

@@ -815,6 +815,36 @@ const STREAM_CACHE: usize = 4;
 /// Seconds of a song that have to be in before it starts.
 const HEAD_START: u64 = 8;
 
+/// Status questions to a speaker in a row without an answer before this
+/// device stops waiting for it (about ten seconds at one every three).
+const GIVE_UP_AFTER: u32 = 3;
+
+/// How long a song sent to a speaker may take to start there (Alexa takes
+/// three to five seconds); until then the speaker still reports the one before.
+const SPEAKER_STARTS_WITHIN: f64 = 20.0;
+
+/// How long a pause or play from here takes to reach the speaker.
+const SPEAKER_OBEYS_WITHIN: f64 = 5.0;
+
+/// What this device waits for the speaker to play after a command from here.
+#[derive(Clone, Debug, PartialEq)]
+enum Wanted {
+    /// This song: picked here.
+    Song(String),
+    /// Any song but this one: skipped from here (the next one may be past
+    /// the app's queue, where the Echo goes on with the artist).
+    Away(String),
+}
+
+impl Wanted {
+    fn met_by(&self, id: &str) -> bool {
+        match self {
+            Wanted::Song(wanted) => wanted == id,
+            Wanted::Away(left) => left != id,
+        }
+    }
+}
+
 /// Texture keys for pictures that come from a catalogue instead of the server.
 const CATALOGUE: &str = "cat:";
 const ARTIST_IMAGE: &str = "artist:";
@@ -1489,8 +1519,9 @@ enum Msg {
     Speakers(Result<Vec<Speaker>, String>),
     /// The queue went to this speaker, or did not.
     Cast(Result<Speaker, String>),
-    /// What the speaker plays now: song id, milliseconds in, playing.
-    EchoStatus(Option<(Song, u64, bool)>),
+    /// What the speaker plays now: song id, milliseconds in, playing; None
+    /// when it is idle; an error when it could not be asked.
+    EchoStatus(Result<Option<(Song, u64, bool)>, String>),
     /// Speakers klang plays on right now, also when started by voice.
     EchoSessions(Vec<(Speaker, Song, u64, bool)>),
     AlbumTracks(Box<Album>, Vec<Song>),
@@ -2032,6 +2063,24 @@ struct App {
     /// The speaker's last report (song id, ms in) and when it came; when to ask next.
     echo_now: Option<(String, u64, f64)>,
     echo_poll_at: f64,
+    /// When the music was sent to the speaker: it takes a few seconds to start.
+    cast_at: f64,
+    /// Status questions in a row that got no answer; at `GIVE_UP_AFTER` this
+    /// device stops waiting for the speaker.
+    echo_failures: u32,
+    /// The speaker the music was taken back from ("this phone"): not followed
+    /// again while it plays on, only once it was quiet or is chosen again.
+    echo_released: Option<String>,
+    /// Where a song taken back from a speaker goes on here (song id, seconds).
+    start_at: Option<(String, u64)>,
+    /// What was just picked or skipped to on the speaker, shown (loading)
+    /// until it plays there.
+    echo_wanted: Option<Wanted>,
+    /// The first song sent to the speaker: "previous" there starts it over.
+    echo_first: Option<String>,
+    /// Until then the speaker's reports may be from before a pick, pause or
+    /// play from here, and do not undo what this device shows.
+    echo_settle_until: f64,
     /// A short confirmation in the top bar, e.g. "Als Nächstes: …", and when it appeared.
     notice: Option<String>,
     notice_at: Option<f64>,
@@ -2221,11 +2270,10 @@ fn persist_account(account: Option<&auth::Account>) {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // The audio session is taken only when music plays (see player.rs):
+        // taken at launch, it stopped other apps' audio and kept klang awake.
         #[cfg(target_os = "ios")]
-        {
-            attach_to_scene(cc);
-            play_through_silent_mode();
-        }
+        attach_to_scene(cc);
         install_style(&cc.egui_ctx);
         let settings: Settings = std::fs::read_to_string(settings_path())
             .ok()
@@ -2305,6 +2353,13 @@ impl App {
             echo_paused: false,
             echo_now: None,
             echo_poll_at: 0.0,
+            cast_at: 0.0,
+            echo_failures: 0,
+            echo_released: None,
+            start_at: None,
+            echo_wanted: None,
+            echo_first: None,
+            echo_settle_until: 0.0,
             notice: None,
             notice_at: None,
             typed_at: None,
@@ -3090,8 +3145,12 @@ impl App {
                 Some(from) => self.queue[from..].iter().map(|queued| queued.id.clone()).collect(),
                 None => vec![song.id.clone()],
             };
-            self.send_to_speaker(&speaker, ids, 0);
+            self.send_to_speaker(ctx, &speaker, ids, 0);
             return;
+        }
+        // A song taken back from a speaker goes on where it was; any other starts at 0.
+        if self.start_at.as_ref().is_some_and(|(id, _)| *id != song.id) {
+            self.start_at = None;
         }
         self.now_playing = Some(song.clone());
         // Every start is a new play to count, a replay of the same song too.
@@ -3182,14 +3241,19 @@ impl App {
             self.stream_pending = false;
             return;
         }
+        // Taken back from a speaker: it starts where the speaker was, so that
+        // part has to be in too.
+        let from = self.start_at.as_ref().filter(|(id, _)| *id == song.id).map_or(0, |(_, seconds)| *seconds);
         let enough = match (total, song.duration) {
-            (Some(total), duration) if duration > 0 => total * HEAD_START.min(duration) / duration,
+            (Some(total), duration) if duration > 0 => total * (from + HEAD_START).min(duration) / duration,
+            _ if from > 0 => u64::MAX,
             _ => 512 * 1024,
         };
         if done || have >= enough {
             let item = self.item_of(&song);
-            self.player.play(download, item);
+            self.player.play(download, item, from);
             self.stream_pending = false;
+            self.start_at = None;
         }
     }
 
@@ -3252,7 +3316,7 @@ impl App {
                             .unwrap_or_default();
                         *kept = (item.cover_id.clone(), bytes);
                     }
-                    let cover = (!kept.1.is_empty()).then_some(kept.1.as_slice());
+                    let cover = (!kept.1.is_empty()).then_some((kept.0.as_str(), kept.1.as_slice()));
                     now_playing::show(Some((&item.title, &item.artist, &item.album, item.duration)), elapsed, playing, cover);
                 }
                 None => now_playing::show(None, 0, false, None),
@@ -3263,41 +3327,20 @@ impl App {
         self.player.setup(source, notify);
         #[cfg(target_os = "ios")]
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            // The output stopped for a call or Siri and was not reopened yet:
-            // a play from the lock screen or the widget reopens it first.
-            static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+            // The player decides what an interruption means: only music that
+            // was playing goes on after it (see player::resume_after).
             let session = self.player.handle();
             now_playing::observe_session(move |event| {
                 use player::Command;
-                match event {
-                    now_playing::Session::Began => {
-                        INTERRUPTED.store(true, Ordering::SeqCst);
-                        session.send(Command::SetPaused(true));
-                    }
-                    now_playing::Session::Ended { resume } => {
-                        INTERRUPTED.store(false, Ordering::SeqCst);
-                        play_through_silent_mode();
-                        session.send(Command::Reopen);
-                        if resume {
-                            session.send(Command::SetPaused(false));
-                        }
-                    }
-                    now_playing::Session::Reset => {
-                        INTERRUPTED.store(false, Ordering::SeqCst);
-                        play_through_silent_mode();
-                        session.send(Command::Reopen);
-                    }
-                }
+                session.send(match event {
+                    now_playing::Session::Began => Command::Interrupted { call: now_playing::in_call() },
+                    now_playing::Session::Ended { resume } => Command::InterruptionEnded { resume },
+                    now_playing::Session::Reset => Command::Reopen,
+                });
             });
             let handle = self.player.handle();
             now_playing::install(move |remote| {
                 use player::Command;
-                let wants_sound = matches!(remote, now_playing::Remote::Play | now_playing::Remote::Toggle);
-                if wants_sound && INTERRUPTED.swap(false, Ordering::SeqCst) {
-                    play_through_silent_mode();
-                    handle.send(Command::Reopen);
-                }
                 handle.send(match remote {
                     now_playing::Remote::Play => Command::SetPaused(false),
                     now_playing::Remote::Pause => Command::SetPaused(true),
@@ -3683,37 +3726,85 @@ impl App {
                 Msg::Cast(Ok(speaker)) => {
                     self.notice = Some(i18n::casting_to(&speaker.name));
                     self.casting = Some(speaker);
-                    self.echo_paused = false;
-                    self.echo_now = None;
                     self.echo_poll_at = 0.0;
+                    self.cast_at = ctx.input(|i| i.time);
+                    self.echo_failures = 0;
+                    self.echo_released = None;
                 }
-                Msg::Cast(Err(error)) => self.status = Some(error),
+                Msg::Cast(Err(error)) => {
+                    // Not sent, or not obeyed: what the speaker says counts again.
+                    self.status = Some(error);
+                    self.echo_wanted = None;
+                    self.echo_settle_until = 0.0;
+                }
                 Msg::EchoSessions(sessions) => {
+                    // The Echo the music was taken back from counts again once it stopped.
+                    if self.echo_released.as_deref().is_some_and(|id| !speakers::still_playing(&sessions, id)) {
+                        self.echo_released = None;
+                    }
                     // Music started on an Echo (by voice, or from another device):
                     // follow it here, as long as this device plays nothing itself.
                     let idle = self.casting.is_none() && !self.playback.active && !self.stream_pending;
                     if let Some((speaker, song, position, playing)) =
-                        sessions.into_iter().filter(|session| session.3).next().filter(|_| idle)
+                        speakers::to_follow(sessions, self.echo_released.as_deref()).filter(|_| idle)
                     {
+                        let now = ctx.input(|i| i.time);
                         self.notice = Some(i18n::playing_on(&speaker.name));
                         self.now_playing = Some(song.clone());
                         self.casting = Some(speaker);
                         self.echo_paused = !playing;
-                        self.echo_now = Some((song.id, position, ctx.input(|i| i.time)));
-                        self.echo_poll_at = ctx.input(|i| i.time) + 3.0;
+                        self.echo_now = Some((song.id, position, now));
+                        self.echo_poll_at = now + 3.0;
+                        self.cast_at = now;
+                        self.echo_failures = 0;
                     }
                 }
                 Msg::EchoStatus(report) => {
-                    if let (Some((reported, position, playing)), Some(_)) = (report, &self.casting) {
-                        let now = ctx.input(|i| i.time);
-                        let id = reported.id.clone();
-                        if self.now_playing.as_ref().is_none_or(|song| song.id != id) {
-                            // Past the app's queue the Echo plays on (the artist): show that song too.
-                            let song = self.queue.iter().find(|song| song.id == id).cloned().unwrap_or(reported);
-                            self.now_playing = Some(song);
+                    let Some(speaker) = self.casting.clone() else { continue };
+                    let now = ctx.input(|i| i.time);
+                    match report {
+                        Ok(Some((reported, position, playing))) if speakers::live(&reported, position) => {
+                            self.echo_failures = 0;
+                            if now < self.echo_settle_until {
+                                if !self.echo_wanted.as_ref().is_some_and(|wanted| wanted.met_by(&reported.id)) {
+                                    // From before the pick or pause here: the speaker is not there yet.
+                                    continue;
+                                }
+                                self.echo_settle_until = 0.0;
+                            }
+                            self.echo_wanted = None;
+                            let id = reported.id.clone();
+                            if self.now_playing.as_ref().is_none_or(|song| song.id != id) {
+                                // Past the app's queue the Echo plays on (the artist): show that song too.
+                                let song = self.queue.iter().find(|song| song.id == id).cloned().unwrap_or(reported);
+                                self.now_playing = Some(song);
+                            }
+                            self.echo_paused = !playing;
+                            self.echo_now = Some((id, position, now));
                         }
-                        self.echo_paused = !playing;
-                        self.echo_now = Some((id, position, now));
+                        // Idle, or long past its song: it stopped. Not in the first
+                        // seconds after sending, while the Echo is still starting.
+                        Ok(_) => {
+                            self.echo_failures = 0;
+                            if now < self.echo_settle_until {
+                                continue;
+                            }
+                            if self.echo_now.is_some() || now - self.cast_at > 30.0 {
+                                self.leave_speaker(i18n::speaker_stopped(&speaker.name));
+                            }
+                        }
+                        // The server (or the Echo behind it) does not answer: after a
+                        // few tries this device stops waiting and is free again.
+                        Err(_) => {
+                            self.echo_failures += 1;
+                            if self.echo_failures >= GIVE_UP_AFTER {
+                                // Play goes on here, from where the speaker was last heard of.
+                                if let Some((id, _, _)) = &self.echo_now {
+                                    self.start_at = Some((id.clone(), self.playback.position_ms / 1000));
+                                }
+                                self.leave_speaker(i18n::speaker_lost(&speaker.name));
+                            }
+                        }
                     }
                 }
                 Msg::ArtistTop(name, songs) => {
@@ -4942,7 +5033,7 @@ impl App {
     }
 
     /// Send the queue from the current song on to `speaker`; this device goes quiet.
-    fn cast_to(&mut self, speaker: &Speaker) {
+    fn cast_to(&mut self, ctx: &egui::Context, speaker: &Speaker) {
         let position = self.queue_position();
         let ids: Vec<String> = match (position, &self.now_playing) {
             (Some(position), _) => self.queue[position..].iter().map(|song| song.id.clone()).collect(),
@@ -4956,11 +5047,21 @@ impl App {
         }
         // Pick up where this device is, unless it is at the very start.
         let offset = if self.playback.active { self.playback.position_ms } else { 0 };
-        self.send_to_speaker(speaker, ids, offset);
+        self.send_to_speaker(ctx, speaker, ids, offset);
         self.speakers_open = false;
     }
 
-    fn send_to_speaker(&mut self, speaker: &Speaker, ids: Vec<String>, offset_ms: u64) {
+    fn send_to_speaker(&mut self, ctx: &egui::Context, speaker: &Speaker, ids: Vec<String>, offset_ms: u64) {
+        // The pick shows at once, loading, until the speaker plays it: it
+        // takes Alexa a few seconds, and until then it reports the song before.
+        let now = ctx.input(|i| i.time);
+        if let Some(first) = ids.first() {
+            self.echo_wanted = Some(Wanted::Song(first.clone()));
+            self.echo_first = Some(first.clone());
+            self.echo_settle_until = now + SPEAKER_STARTS_WITHIN;
+            self.echo_now = Some((first.clone(), offset_ms, now));
+            self.echo_paused = false;
+        }
         let Some(client) = self.client.clone() else { return };
         if self.playback.active {
             self.player.stop();
@@ -4983,7 +5084,7 @@ impl App {
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let report = Echos::new(client).status(&speaker).ok().flatten();
+                    let report = Echos::new(client).status(&speaker);
                     let _ = tx.send(Msg::EchoStatus(report));
                     ctx.request_repaint();
                 });
@@ -4991,11 +5092,13 @@ impl App {
         }
         if let Some((id, position, at)) = &self.echo_now {
             if self.now_playing.as_ref().is_some_and(|song| song.id == *id) {
-                let ms = if self.echo_paused { *position } else { position + ((now - at).max(0.0) * 1000.0) as u64 };
+                let starting = self.echo_wanted.is_some();
+                let still = self.echo_paused || starting;
+                let ms = if still { *position } else { position + ((now - at).max(0.0) * 1000.0) as u64 };
                 self.playback = Playback {
-                    loading: false,
+                    loading: starting,
                     active: true,
-                    playing: !self.echo_paused,
+                    playing: !still,
                     elapsed: ms / 1000,
                     position_ms: ms,
                 };
@@ -5037,7 +5140,39 @@ impl App {
             *at = now;
         }
         self.echo_poll_at = now + 5.0;
+        self.echo_settle_until = self.echo_settle_until.max(now + SPEAKER_OBEYS_WITHIN);
         self.speaker_control(Control::Seek(seconds * 1000));
+    }
+
+    /// "This phone": the music comes back from the speaker, always, whether the
+    /// speaker answers or not. A song that played there goes on here where it
+    /// was; the speaker is told to pause and is not followed again while it
+    /// plays on (it may not hear the pause, far from home).
+    fn take_back(&mut self, ctx: &egui::Context) {
+        let Some(speaker) = self.casting.clone() else { return };
+        let song = self.now_playing.clone().filter(|_| !self.echo_paused && self.echo_now.is_some());
+        let seconds = self.playback.position_ms / 1000;
+        self.speaker_control(Control::Pause);
+        self.echo_released = Some(speaker.id);
+        self.leave_speaker(t(Key::BackHere).into());
+        self.playback = Playback::of(&self.player, self.stream_pending);
+        if let Some(song) = song {
+            self.start_at = Some((song.id.clone(), seconds));
+            self.play(ctx, &song);
+        }
+    }
+
+    /// This device stops playing along with the speaker; `notice` says why.
+    fn leave_speaker(&mut self, notice: String) {
+        self.casting = None;
+        self.echo_paused = false;
+        self.echo_now = None;
+        self.echo_wanted = None;
+        self.echo_first = None;
+        self.echo_settle_until = 0.0;
+        self.echo_failures = 0;
+        self.echo_poll_at = 0.0;
+        self.notice = Some(notice);
     }
 
     /// Tell the speaker music plays on now; quietly, errors go to the status line.
@@ -5061,9 +5196,7 @@ impl App {
                     let this = if cfg!(any(target_os = "ios", target_os = "android")) { t(Key::ThisPhone) } else { t(Key::ThisComputer) };
                     if speaker_row(ui, this, "klang", here).clicked() {
                         if !here {
-                            self.speaker_control(Control::Pause);
-                            self.casting = None;
-                            self.echo_paused = false;
+                            self.take_back(ctx);
                         }
                         close = true;
                     }
@@ -5087,7 +5220,7 @@ impl App {
                                 let active = self.casting.as_ref().is_some_and(|on| on.id == speaker.id);
                                 let kind = if speaker.kind == "alexa" { "Alexa" } else { speaker.kind.as_str() };
                                 if speaker_row(ui, &speaker.name, kind, active).clicked() {
-                                    self.cast_to(speaker);
+                                    self.cast_to(ctx, speaker);
                                 }
                             }
                         }
@@ -5197,6 +5330,7 @@ impl App {
                 }
                 *at = now;
             }
+            self.echo_settle_until = self.echo_settle_until.max(now + SPEAKER_OBEYS_WITHIN);
             self.speaker_control(if self.echo_paused { Control::Pause } else { Control::Resume });
         } else if self.playback.active {
             self.player.toggle();
@@ -5208,9 +5342,38 @@ impl App {
     /// Next (`step` 1) or previous (-1) track, here or on the speaker.
     fn step(&mut self, ctx: &egui::Context, step: isize) {
         if self.casting.is_some() {
-            // The Echo has its own queue (and plays on past ours): it skips itself.
+            // The Echo has its own queue (and plays on past ours): it skips
+            // itself, which takes Alexa a few seconds. The song it goes to
+            // shows at once, loading: the next or previous in the app's queue,
+            // which the Echo got from here.
+            let now = ctx.input(|i| i.time);
+            if let Some(current) = self.now_playing.clone() {
+                let sent = self.echo_first.is_some();
+                let at = self.queue.iter().position(|song| song.id == current.id).filter(|_| sent);
+                let first = self.echo_first.as_deref() == Some(current.id.as_str());
+                let to = match (step > 0, at) {
+                    (true, Some(at)) => self.queue.get(at + 1).cloned(),
+                    (false, Some(at)) if !first && at > 0 => self.queue.get(at - 1).cloned(),
+                    _ => None,
+                };
+                if let Some(song) = to {
+                    self.now_playing = Some(song.clone());
+                    self.echo_now = Some((song.id, 0, now));
+                    self.echo_wanted = Some(Wanted::Away(current.id));
+                } else if step > 0 {
+                    // Past the app's queue: some other song, not known yet.
+                    // The bar stands where it is now until then.
+                    self.echo_now = Some((current.id.clone(), self.playback.position_ms, now));
+                    self.echo_wanted = Some(Wanted::Away(current.id));
+                } else {
+                    // "Previous" on the first song starts it over.
+                    self.echo_now = Some((current.id, 0, now));
+                }
+                self.echo_paused = false;
+                self.echo_settle_until = now + if self.echo_wanted.is_some() { SPEAKER_STARTS_WITHIN } else { SPEAKER_OBEYS_WITHIN };
+            }
             self.speaker_control(if step > 0 { Control::Next } else { Control::Previous });
-            self.echo_poll_at = ctx.input(|i| i.time) + 2.0;
+            self.echo_poll_at = now + 2.0;
         } else {
             self.skip(ctx, step);
         }
@@ -6745,33 +6908,6 @@ impl App {
             title_hit.on_hover_text(title.to_owned());
         }
         action
-    }
-}
-
-#[cfg(target_os = "ios")]
-#[link(name = "AVFAudio", kind = "framework")]
-unsafe extern "C" {}
-
-/// Music plays with the ring/silent switch on silent and in the background,
-/// like every music app: the audio session's Playback category.
-#[cfg(target_os = "ios")]
-fn play_through_silent_mode() {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{class, msg_send};
-    let Some(session_class) = AnyClass::get(c"AVAudioSession") else {
-        return;
-    };
-    unsafe {
-        let session: *mut AnyObject = msg_send![session_class, sharedInstance];
-        if session.is_null() {
-            return;
-        }
-        let name = std::ffi::CString::new("AVAudioSessionCategoryPlayback").unwrap();
-        let category: Retained<AnyObject> = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
-        let null: *mut *mut AnyObject = std::ptr::null_mut();
-        let _: Bool = msg_send![session, setCategory: &*category, error: null];
-        let _: Bool = msg_send![session, setActive: Bool::YES, error: null];
     }
 }
 
