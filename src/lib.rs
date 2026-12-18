@@ -818,6 +818,8 @@ const STREAM_CACHE: usize = 4;
 /// Seconds of a song that have to be in before it starts.
 const HEAD_START: u64 = 8;
 
+/// The pause in typing after which the library is searched (search page only).
+const TYPING_PAUSE: f64 = 0.4;
 
 /// How long a song may wait for data before the listener hears why.
 const STALL_NOTICE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -976,6 +978,36 @@ enum CatalogueTap {
     Action,
     /// The row itself: open it / play it.
     Open,
+}
+
+/// A part of the search page (see `App::search_sections`).
+#[derive(Clone, Debug, PartialEq)]
+enum SearchSection {
+    Artists,
+    Albums,
+    Songs,
+    /// Podcasts found that are subscribed already.
+    Podcasts(Vec<api::Podcast>),
+    /// Music the catalogue has and the library lacks.
+    Catalogue,
+    /// Podcasts found that are not subscribed.
+    NewPodcasts(Vec<api::Podcast>),
+    /// Searched as typed: a hint that Return looks further.
+    MoreOnReturn,
+}
+
+impl SearchSection {
+    fn has_results(&self) -> bool {
+        !matches!(self, SearchSection::MoreOnReturn)
+    }
+}
+
+/// Podcast results split into those already subscribed (by feed, or by
+/// name) and new ones, each in the directory's order.
+fn podcasts_by_subscription(hits: &[api::Podcast], subscribed: &[api::Podcast]) -> (Vec<api::Podcast>, Vec<api::Podcast>) {
+    hits.iter().cloned().partition(|hit| {
+        subscribed.iter().any(|mine| mine.feed == hit.feed || (!mine.title.is_empty() && mine.title.eq_ignore_ascii_case(&hit.title)))
+    })
 }
 
 /// A catalogue result: picture, title over subtitle, album and length (when
@@ -2147,6 +2179,9 @@ struct App {
     cover_retry_at: HashMap<String, f64>,
     /// Covers are fetched a few at a time (see `CoverQueue`).
     cover_queue: Arc<CoverQueue>,
+    /// The query the catalogue and podcasts were last searched for: typing
+    /// searches only the library, Return everything.
+    searched: String,
     /// The song whose stalled download was already reported.
     stall_told: Option<String>,
     tx: Sender<Msg>,
@@ -2421,6 +2456,7 @@ impl App {
             failed_covers: HashSet::new(),
             cover_retry_at: HashMap::new(),
             cover_queue: Arc::default(),
+            searched: String::new(),
             stall_told: None,
             tx,
             rx,
@@ -2749,6 +2785,8 @@ impl App {
         });
     }
 
+    /// The search asked for (Return, the keyboard's "Suchen", a tap): opens
+    /// the results and looks in the library, the catalogue and the podcasts.
     fn run_search(&mut self, ctx: &egui::Context) {
         let query = self.search.trim().to_string();
         if query.is_empty() {
@@ -2760,10 +2798,13 @@ impl App {
         }
         self.navigate(ctx, View::Search);
         self.ready.search = false;
+        self.searched = query.clone();
         let catalogue_query = query.clone();
         if self.extensions.requests {
             let wanted = query.clone();
             self.spawn(ctx, move |client| Msg::PodcastHits(wanted.clone(), client.podcast_search(&wanted).unwrap_or_default()));
+            // Which podcasts are subscribed: those keep their place among the results.
+            self.spawn(ctx, |client| Msg::Podcasts(client.podcasts().unwrap_or_default()));
         } else {
             self.podcast_hits.clear();
         }
@@ -2778,6 +2819,35 @@ impl App {
         self.spawn(ctx, move |client| {
             Msg::Catalogue(catalogue_query.clone(), client.catalogue_search(&catalogue_query).unwrap_or_default())
         });
+    }
+
+    /// Search as you type: only the library, and only on the search page,
+    /// in place. Typing never leaves the page, and it asks nothing of the
+    /// catalogue or the podcasts: that waits for Return. On the iPhone a
+    /// pause of a third of a second used to open the results with all of
+    /// that, mid-word, from whatever page the field was tapped on.
+    fn search_library(&mut self, ctx: &egui::Context) {
+        let query = self.search.trim().to_string();
+        if query.chars().count() < 2 || !matches!(self.view, View::Search) {
+            return;
+        }
+        self.ready.search = false;
+        self.spawn(ctx, move |client| match client.search(&query) {
+            Ok(hit) => Msg::Search(query, hit),
+            Err(error) => Msg::Error(error),
+        });
+    }
+
+    /// A pause after typing searches the library, on the search page only.
+    fn after_typing(&mut self, ctx: &egui::Context) {
+        let Some(typed) = self.typed_at else { return };
+        let now = ctx.input(|i| i.time);
+        if now - typed >= TYPING_PAUSE {
+            self.typed_at = None;
+            self.search_library(ctx);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(TYPING_PAUSE - (now - typed)));
+        }
     }
 
     /// Play `songs[index]` and keep `songs` as the queue around it.
@@ -4316,10 +4386,15 @@ impl App {
             let text = ui.painter().layout_no_wrap(label.to_owned(), font(TEXT_CAPTION), color);
             ui.painter().galley(cell.center() + egui::vec2(-text.size().x / 2.0, 5.0), text, color);
             if response.clicked() {
-                if matches!(target, View::Search) {
+                let search = matches!(target, View::Search);
+                if search {
                     self.focus_search = true;
                 }
                 self.navigate(ctx, target);
+                // Typed on another page and not sent: the library's hits for it.
+                if search && self.searched != self.search.trim() {
+                    self.search_library(ctx);
+                }
             }
         }
     }
@@ -6381,46 +6456,93 @@ impl App {
             loading_state(ui, t(Key::Searching));
             return;
         }
-        // Nothing in the library is exactly when the catalogue matters: only an
-        // empty catalogue too (or none asked) makes it t(Key::NothingFound).
-        let catalogue_has = self.settings.downloads
-            && self.catalogue.as_ref().is_some_and(|c| !c.artists.is_empty() || !c.tracks.is_empty());
-        if nothing && !catalogue_has && self.podcast_hits.is_empty() {
+        let sections = self.search_sections();
+        let more_on_return = sections.contains(&SearchSection::MoreOnReturn);
+        if !sections.iter().any(|section| section.has_results()) {
             empty_state(
                 ui,
                 Icon::Search,
                 t(Key::NothingFound),
-                t(Key::TryOtherSearch),
+                if more_on_return { i18n::search_more() } else { t(Key::TryOtherSearch) },
             );
             return;
         }
+        for section in sections {
+            match section {
+                SearchSection::Artists => {
+                    section_label(ui, t(Key::Artists));
+                    ui.add_space(SPACE_XS);
+                    self.artist_tiles(ctx, ui, &hit.artists);
+                    ui.add_space(SPACE_M);
+                }
+                SearchSection::Albums => {
+                    section_label(ui, t(Key::Albums));
+                    ui.add_space(SPACE_XS);
+                    self.album_tiles(ctx, ui, &hit.albums, false);
+                    ui.add_space(SPACE_M);
+                }
+                SearchSection::Songs => {
+                    section_label(ui, t(Key::Songs));
+                    ui.add_space(SPACE_XS);
+                    self.song_list(ctx, ui, &hit.songs, Columns::BOTH);
+                }
+                SearchSection::Podcasts(podcasts) => {
+                    ui.add_space(SPACE_XL);
+                    section_label(ui, t(Key::YourPodcasts));
+                    ui.add_space(SPACE_XS);
+                    self.podcast_tiles(ctx, ui, &podcasts);
+                }
+                SearchSection::NewPodcasts(podcasts) => {
+                    ui.add_space(SPACE_XL);
+                    section_label(ui, t(Key::Podcasts));
+                    ui.add_space(SPACE_XS);
+                    self.podcast_tiles(ctx, ui, &podcasts);
+                }
+                SearchSection::Catalogue => self.catalogue_section(ctx, ui, &hit),
+                SearchSection::MoreOnReturn => {
+                    ui.add_space(SPACE_L);
+                    ui.add(egui::Label::new(egui::RichText::new(i18n::search_more()).size(TEXT_SMALL).color(TEXT_WEAK)).wrap());
+                }
+            }
+        }
+    }
+
+    /// What the search page shows, in order. Music first, podcasts after it
+    /// (Jeremy: podcasts kept ranking above the music): the library's
+    /// artists, albums and songs; podcasts already subscribed right after
+    /// them; then the catalogue's music; new podcasts from Apple's directory
+    /// last. The catalogue and the podcasts answer only a search asked for
+    /// with Return; typed on since, they belong to another query and stay away.
+    fn search_sections(&self) -> Vec<SearchSection> {
+        let hit = &self.search_hit;
+        let full = !self.searched.is_empty() && self.searched == self.search.trim();
+        let mut sections = Vec::new();
         if !hit.artists.is_empty() {
-            section_label(ui, t(Key::Artists));
-            ui.add_space(SPACE_XS);
-            self.artist_tiles(ctx, ui, &hit.artists);
-            ui.add_space(SPACE_M);
+            sections.push(SearchSection::Artists);
         }
         if !hit.albums.is_empty() {
-            section_label(ui, t(Key::Albums));
-            ui.add_space(SPACE_XS);
-            self.album_tiles(ctx, ui, &hit.albums, false);
-            ui.add_space(SPACE_M);
+            sections.push(SearchSection::Albums);
         }
         if !hit.songs.is_empty() {
-            section_label(ui, t(Key::Songs));
-            ui.add_space(SPACE_XS);
-            self.song_list(ctx, ui, &hit.songs, Columns::BOTH);
+            sections.push(SearchSection::Songs);
         }
-        if !self.podcast_hits.is_empty() {
-            ui.add_space(SPACE_M);
-            section_label(ui, t(Key::Podcasts));
-            ui.add_space(SPACE_XS);
-            let hits = self.podcast_hits.clone();
-            self.podcast_tiles(ctx, ui, &hits);
+        if full {
+            let (subscribed, new) = podcasts_by_subscription(&self.podcast_hits, &self.podcasts);
+            if !subscribed.is_empty() {
+                sections.push(SearchSection::Podcasts(subscribed));
+            }
+            let catalogue_has = self.settings.downloads
+                && self.catalogue.as_ref().is_some_and(|c| !c.artists.is_empty() || !c.tracks.is_empty());
+            if catalogue_has {
+                sections.push(SearchSection::Catalogue);
+            }
+            if !new.is_empty() {
+                sections.push(SearchSection::NewPodcasts(new));
+            }
+        } else if self.extensions.requests || self.settings.downloads {
+            sections.push(SearchSection::MoreOnReturn);
         }
-        if self.settings.downloads {
-            self.catalogue_section(ctx, ui, &hit);
-        }
+        sections
     }
 
     fn podcast_tiles(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, podcasts: &[api::Podcast]) {
@@ -7098,7 +7220,12 @@ impl eframe::App for App {
         if self.refresh_search_at.is_some_and(|at| now >= at) {
             self.refresh_search_at = None;
             if matches!(self.view, View::Search) {
-                self.run_search(ctx);
+                // As it was searched: all of it after Return, else the library.
+                if self.searched == self.search.trim() {
+                    self.run_search(ctx);
+                } else {
+                    self.search_library(ctx);
+                }
             }
         }
         // History by keyboard (⌘[ ⌘] or ⌘← ⌘→) and by the mouse's side buttons.
@@ -7120,18 +7247,7 @@ impl eframe::App for App {
         } else if forward {
             self.travel(ctx, 1);
         }
-        // A pause of a third of a second after typing starts the search.
-        if let Some(typed) = self.typed_at {
-            let now = ctx.input(|i| i.time);
-            if now - typed >= 0.3 {
-                self.typed_at = None;
-                if self.search.trim().chars().count() >= 2 {
-                    self.run_search(ctx);
-                }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.3 - (now - typed)));
-            }
-        }
+        self.after_typing(ctx);
         // A song waiting for its first seconds starts as soon as they are in.
         if self.stream_pending {
             self.start_when_ready(ctx);

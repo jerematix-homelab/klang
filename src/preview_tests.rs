@@ -346,6 +346,7 @@ impl Shot {
             failed_covers: HashSet::new(),
             cover_retry_at: HashMap::new(),
             cover_queue: Arc::default(),
+            searched: String::new(),
             stall_told: None,
             tx,
             rx,
@@ -634,6 +635,8 @@ impl Shot {
         app.queue_source.clear();
         app.artist_albums.clear();
         app.artist_top.clear();
+        app.searched.clear();
+        app.podcast_hits.clear();
         app.loading = 0;
         app.stream_pending = false;
         app.autoplay = None;
@@ -938,6 +941,7 @@ fn preview_search_and_status() {
     shot.app.search = "milky chance".into();
     shot.app.settings.downloads = true;
     shot.app.view = View::Search;
+    shot.app.searched = "milky chance".into();
     let stolen = Song { title: "Stolen Dance".into(), artist: "Milky Chance".into(), album: "Sadnecessary".into(), ..tracks()[0].clone() };
     shot.app.search_hit = SearchHit { artists: vec![], albums: vec![], songs: vec![stolen] };
     let track = |title: &str, album: &str, seconds: u64| api::CatalogueTrack {
@@ -1208,6 +1212,7 @@ fn preview_english() {
     shot.app.search = "milky chance".into();
     shot.app.settings.downloads = true;
     shot.app.view = View::Search;
+    shot.app.searched = "milky chance".into();
     let track = |title: &str, album: &str| api::CatalogueTrack {
         artist: "Milky Chance".into(),
         title: title.into(),
@@ -1826,6 +1831,101 @@ fn a_cover_the_server_was_too_busy_for_is_asked_again_later() {
     app.ensure_cover(&ctx, "cover-x");
     assert!(app.pending_covers.contains("cover-x"), "asked again once the pause is over");
     assert!(!app.cover_retry_at.contains_key("cover-x"));
+}
+
+/// "Manchmal schickt die Suche schon ab, obwohl ich das nicht wollte": on the
+/// iPhone a pause of a third of a second in the search field opened the
+/// results page from wherever she was, mid-word, and asked the catalogue
+/// and the podcast directory. Typing now only looks in the library, and only
+/// when the search page is open; Return searches everything.
+#[test]
+fn typing_searches_only_the_library_and_stays_on_the_page() {
+    use crate::test_http::{serve, Request, Response};
+    let mut shot = Shot::new(PHONE);
+    shot.scene(PHONE);
+    let ctx = shot.ctx.clone();
+    let app = &mut shot.app;
+    app.client = Some(test_client(serve(Arc::new(|_: &Request| Response::new(404, "")))));
+    app.settings.downloads = true;
+    app.extensions.requests = true;
+
+    app.view = View::Albums;
+    app.search = "toco".into();
+    app.typed_at = Some(-1.0);
+    app.after_typing(&ctx);
+    assert!(matches!(app.view, View::Albums), "typing left the page");
+    assert_eq!(app.loading, 0, "typing asked the server");
+    assert!(app.searched.is_empty());
+
+    app.view = View::Search;
+    app.typed_at = Some(-1.0);
+    app.after_typing(&ctx);
+    assert_eq!(app.loading, 1, "on the search page typing looks in the library, nothing else");
+    assert!(app.searched.is_empty());
+    assert_eq!(app.search_sections(), vec![SearchSection::MoreOnReturn]);
+
+    // Return: the results page with everything. (No catalogue or podcast
+    // directory here: those are outside, on the internet.)
+    app.settings.downloads = false;
+    app.extensions.requests = false;
+    app.view = View::Albums;
+    app.loading = 0;
+    app.run_search(&ctx);
+    assert!(matches!(app.view, View::Search));
+    assert_eq!(app.searched, "toco");
+    assert_eq!(app.loading, 1);
+}
+
+/// "Es sollte immer erst Musik und dann Podcasts kommen, außer die existieren
+/// schon": the library, then podcasts she has, then music to fetch, then new
+/// podcasts. Typed further but not sent: only the library, and a hint.
+#[test]
+fn search_shows_music_before_new_podcasts() {
+    // Tall, to see every section at once.
+    let tall = egui::vec2(1180.0, 2300.0);
+    let mut shot = Shot::new(tall);
+    shot.scene(tall);
+    shot.covers(&ids(&album_ids(&library())));
+    shot.photos(&artists()[..1], 1);
+    let podcast = |feed: &str, title: &str| api::Podcast { feed: feed.into(), title: title.into(), author: "Milky Chance".into(), picture: String::new() };
+    let mine = podcast("https://feeds.example/mine", "Milky Chance Talks");
+    let renamed = podcast("https://feeds.example/renamed-old", "Sadnecessary Radio");
+    let new = podcast("https://feeds.example/new", "Milky Chance Daily");
+    let app = &mut shot.app;
+    app.view = View::Search;
+    app.search = "milky chance".into();
+    app.searched = "milky chance".into();
+    app.settings.downloads = true;
+    app.search_hit = SearchHit { artists: artists()[..1].to_vec(), albums: library()[..2].to_vec(), songs: tracks()[..2].to_vec() };
+    app.podcasts = vec![mine.clone(), api::Podcast { feed: "https://feeds.example/renamed".into(), ..renamed.clone() }];
+    app.podcast_hits = vec![new.clone(), mine.clone(), renamed.clone()];
+    app.catalogue = Some(api::CatalogueHit {
+        artists: vec![],
+        tracks: vec![api::CatalogueTrack { artist: "Milky Chance".into(), title: "Cocoon".into(), album: "Blossom".into(), duration: 211, ..Default::default() }],
+    });
+    assert_eq!(
+        app.search_sections(),
+        vec![
+            SearchSection::Artists,
+            SearchSection::Albums,
+            SearchSection::Songs,
+            SearchSection::Podcasts(vec![mine.clone(), renamed.clone()]),
+            SearchSection::Catalogue,
+            SearchSection::NewPodcasts(vec![new.clone()]),
+        ]
+    );
+    for podcast in [&mine, &renamed, &new] {
+        let key = format!("{URL_PICTURE}{}", podcast.picture);
+        app.pending_covers.insert(key.clone());
+        app.failed_covers.insert(key);
+    }
+    shot.shot("18d-search-music-before-podcasts", None);
+    let app = &mut shot.app;
+    app.search = "milky chance d".into();
+    assert_eq!(
+        app.search_sections(),
+        vec![SearchSection::Artists, SearchSection::Albums, SearchSection::Songs, SearchSection::MoreOnReturn]
+    );
 }
 
 /// The log, for "it does not play" without a cable to the phone.

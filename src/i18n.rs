@@ -206,6 +206,8 @@ pub enum Key {
     GetAlbum,
     GetAllAlbums,
     Podcasts,
+    /// Search: podcasts found that are subscribed already.
+    YourPodcasts,
     Subscribe,
     Subscribed,
     AutoEpisodes,
@@ -388,6 +390,7 @@ fn german(key: Key) -> &'static str {
         GetAlbum => "Album laden",
         GetAllAlbums => "Alle Alben laden",
         Podcasts => "Podcasts",
+        YourPodcasts => "Deine Podcasts",
         Subscribe => "Abonnieren",
         Subscribed => "Abonniert",
         AutoEpisodes => "Neue Folgen automatisch laden",
@@ -555,6 +558,7 @@ fn english(key: Key) -> &'static str {
         GetAlbum => "Get album",
         GetAllAlbums => "Get all albums",
         Podcasts => "Podcasts",
+        YourPodcasts => "Your podcasts",
         Subscribe => "Subscribe",
         Subscribed => "Subscribed",
         AutoEpisodes => "Fetch new episodes automatically",
@@ -703,6 +707,16 @@ pub fn cannot_play(title: &str, undecodable: bool) -> String {
 pub fn server_slow(why: &str) -> String {
     let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
     if de() { format!("Der Server liefert gerade nichts, klang versucht es weiter{why}") } else { format!("The server sends nothing right now, klang keeps trying{why}") }
+}
+
+/// Under results searched as you type: Return searches the catalogue and podcasts too.
+pub fn search_more() -> &'static str {
+    match (de(), cfg!(any(target_os = "ios", target_os = "android"))) {
+        (true, true) => "„Suchen“ auf der Tastatur sucht auch im Katalog und bei Podcasts.",
+        (true, false) => "Die Eingabetaste sucht auch im Katalog und bei Podcasts.",
+        (false, true) => "“Search” on the keyboard also looks in the catalogue and podcasts.",
+        (false, false) => "Return also searches the catalogue and podcasts.",
+    }
 }
 
 /// The speaker played to the end, or was stopped there.
