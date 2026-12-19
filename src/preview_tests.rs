@@ -259,6 +259,9 @@ impl Shot {
             catalogue_library: HashMap::new(),
             catalogue_tracklists: HashMap::new(),
             podcast_hits: Vec::new(),
+            episode_hits: Vec::new(),
+            episodes_pending: false,
+            episode_error: None,
             podcast_page: None,
             podcast_songs: Vec::new(),
             podcasts: Vec::new(),
@@ -540,6 +543,7 @@ impl Shot {
         app.playlists.clear();
         app.search.clear();
         app.search_hit = SearchHit::default();
+        app.episode_hits.clear();
         app.now_playing = None;
         app.queue.clear();
         app.textures = Covers::default();
@@ -1012,6 +1016,17 @@ fn preview_phone() {
     shot.photos(&artists()[..2], 2);
     shot.app.search_hit = SearchHit { artists: artists()[..2].to_vec(), albums: all[..4].to_vec(), songs: tracks() };
     shot.shot("34-phone-search", None);
+
+    let app = shot.scene(PHONE);
+    app.view = View::Search;
+    app.search = "Hartmut Rosa".into();
+    app.episode_hits = ["Warum bleiben wir erschöpft?", "Prof. Dr. Hartmut Rosa – Wie führt man ein gelungenes Leben?"]
+        .into_iter().enumerate().map(|(i, title)| api::EpisodeHit {
+            feed: "https://example.org/rss".into(),
+            show: "Hotel Matze".into(),
+            episode: api::Episode { guid: i.to_string(), title: title.into(), duration: 5400, ..Default::default() },
+        }).collect();
+    shot.shot("34b-phone-episodes", None);
 
     let app = shot.scene(PHONE);
     app.logged_in = false;

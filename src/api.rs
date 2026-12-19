@@ -288,6 +288,45 @@ pub struct Episode {
     pub state: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct EpisodeHit {
+    pub feed: String,
+    pub show: String,
+    pub episode: Episode,
+}
+
+impl EpisodeHit {
+    // The feed may append a description in parentheses to the directory title.
+    pub fn matches(&self, song: &Song) -> bool {
+        song.album == self.show && (song.title == self.episode.title
+            || song.title.strip_prefix(&self.episode.title).is_some_and(|tail| tail.starts_with(" (")))
+    }
+}
+
+fn episode_hits(value: &Value) -> Vec<EpisodeHit> {
+    let mut seen = std::collections::HashSet::new();
+    value["results"].as_array().into_iter().flatten().filter_map(|item| {
+        let field = |key: &str| item[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let feed = field("feedUrl")?;
+        let guid = field("episodeGuid")?;
+        let show = field("collectionName")?;
+        let title = field("trackName")?;
+        if !seen.insert((feed, guid)) {
+            return None;
+        }
+        Some(EpisodeHit {
+            feed: feed.into(),
+            show: show.into(),
+            episode: Episode {
+                guid: guid.into(),
+                title: title.into(),
+                duration: item["trackTimeMillis"].as_u64().unwrap_or_default() / 1000,
+                ..Episode::default()
+            },
+        })
+    }).collect()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PodcastPage {
     pub podcast: Podcast,
@@ -1242,6 +1281,31 @@ impl Client {
             .collect())
     }
 
+    pub fn episode_search(&self, term: &str) -> Result<Vec<EpisodeHit>, String> {
+        let country = match crate::i18n::lang() {
+            crate::i18n::Lang::De => "DE",
+            crate::i18n::Lang::En => "US",
+        };
+        let url = format!("https://itunes.apple.com/search?media=podcast&entity=podcastEpisode&country={country}&limit=12&term={}", urlencode(term));
+        let value = serde_json::from_slice(&self.external(&url)?).map_err(|error| error.to_string())?;
+        Ok(episode_hits(&value))
+    }
+
+    /// Older directory results can be outside the server's 200-episode feed
+    /// window. Queue by GUID and wait for Navidrome to index the file.
+    pub fn fetch_episode_hit(&self, hit: &EpisodeHit) -> Result<Song, String> {
+        self.podcast_episode(&hit.feed, &hit.episode.guid)?;
+        for attempt in 0..24 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            if let Some(song) = self.podcast_songs(&hit.show)?.into_iter().find(|song| hit.matches(song)) {
+                return Ok(song);
+            }
+        }
+        Err(format!("{} · {}", hit.episode.title, t(Key::NothingFound)))
+    }
+
     fn podcast_url(&self, path: &str) -> String {
         format!("{}/klang-requests/{path}", self.settings.base.trim_end_matches('/'))
     }
@@ -1547,6 +1611,23 @@ pub fn format_duration(seconds: u64) -> String {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn episodes_keep_the_feed_identity_and_match_enriched_library_titles() {
+        let hit = serde_json::json!({"feedUrl":"https://example.org/rss", "episodeGuid":"tag:123",
+            "collectionName":"Hotel Matze", "trackName":"Hartmut Rosa", "trackTimeMillis":90000});
+        let hits = episode_hits(&serde_json::json!({"results":[hit, hit, {"trackName":"No GUID"}]}));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].episode.guid, "tag:123");
+        assert_eq!(hits[0].episode.duration, 90);
+        let mut song = Song { album: "Hotel Matze".into(), title: "Hartmut Rosa (Gast)".into(), ..Song::default() };
+        assert!(hits[0].matches(&song));
+        song.title = "Hartmut Rosa 2".into();
+        assert!(!hits[0].matches(&song));
+        song.title = "Hartmut Rosa".into();
+        song.album = "Another show".into();
+        assert!(!hits[0].matches(&song));
+    }
 
     #[test]
     fn old_api_key_becomes_a_header_row() {

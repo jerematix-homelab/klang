@@ -1418,6 +1418,8 @@ enum Msg {
     Catalogue(String, CatalogueHit),
     /// Podcasts found for the search named.
     PodcastHits(String, Vec<api::Podcast>),
+    EpisodeHits(String, Result<Vec<api::EpisodeHit>, String>),
+    EpisodeReady(String, String, Result<Song, String>),
     PodcastPage(String, Result<api::PodcastPage, String>),
     /// The downloaded episodes of the show named, as library songs.
     PodcastSongs(String, Vec<Song>),
@@ -1949,6 +1951,9 @@ struct App {
     /// album the server has song by song (in playlists) from a missing one.
     catalogue_tracklists: HashMap<u64, Vec<(String, String)>>,
     podcast_hits: Vec<api::Podcast>,
+    episode_hits: Vec<api::EpisodeHit>,
+    episodes_pending: bool,
+    episode_error: Option<String>,
     podcast_page: Option<api::PodcastPage>,
     podcast_songs: Vec<Song>,
     /// Subscribed podcasts, shown with the playlists.
@@ -2173,6 +2178,9 @@ impl App {
             catalogue_library: HashMap::new(),
             catalogue_tracklists: HashMap::new(),
             podcast_hits: Vec::new(),
+            episode_hits: Vec::new(),
+            episodes_pending: false,
+            episode_error: None,
             podcast_page: None,
             podcast_songs: Vec::new(),
             podcasts: Vec::new(),
@@ -2535,7 +2543,12 @@ impl App {
         self.navigate(ctx, View::Search);
         self.ready.search = false;
         let catalogue_query = query.clone();
-        if self.extensions.requests {
+        self.episode_hits.clear();
+        self.episode_error = None;
+        self.episodes_pending = self.extensions.requests;
+        if self.episodes_pending {
+            let term = query.clone();
+            self.spawn(ctx, move |client| Msg::EpisodeHits(term.clone(), client.episode_search(&term)));
             let wanted = query.clone();
             self.spawn(ctx, move |client| Msg::PodcastHits(wanted.clone(), client.podcast_search(&wanted).unwrap_or_default()));
         } else {
@@ -3474,6 +3487,28 @@ impl App {
                     if self.lyrics.as_ref().is_some_and(|(asked, _)| *asked == id) {
                         self.lyrics = Some((id, Some(words)));
                         self.lyric_line = None;
+                    }
+                }
+                Msg::EpisodeHits(query, result) => {
+                    if query == self.search.trim() {
+                        self.episodes_pending = false;
+                        match result {
+                            Ok(hits) => self.episode_hits = hits,
+                            Err(error) => self.episode_error = Some(error),
+                        }
+                    }
+                }
+                Msg::EpisodeReady(feed, guid, result) => {
+                    if let Some(hit) = self.episode_hits.iter_mut().find(|h| h.feed == feed && h.episode.guid == guid) {
+                        hit.episode.state.clear();
+                        match result {
+                            Ok(song) => {
+                                if !self.search_hit.songs.iter().any(|s| s.id == song.id) {
+                                    self.search_hit.songs.push(song);
+                                }
+                            }
+                            Err(error) => self.status = Some(error),
+                        }
                     }
                 }
                 Msg::PodcastHits(query, hits) => {
@@ -5828,7 +5863,15 @@ impl App {
         // empty catalogue too (or none asked) makes it t(Key::NothingFound).
         let catalogue_has = self.settings.downloads
             && self.catalogue.as_ref().is_some_and(|c| !c.artists.is_empty() || !c.tracks.is_empty());
-        if nothing && !catalogue_has && self.podcast_hits.is_empty() {
+        if nothing && !catalogue_has && self.podcast_hits.is_empty() && self.episode_hits.is_empty() {
+            if self.episodes_pending {
+                loading_state(ui, t(Key::Searching));
+                return;
+            }
+            if let Some(error) = &self.episode_error {
+                empty_state(ui, Icon::Search, t(Key::PodcastEpisodes), &i18n::failed(error));
+                return;
+            }
             empty_state(
                 ui,
                 Icon::Search,
@@ -5853,6 +5896,21 @@ impl App {
             section_label(ui, t(Key::Songs));
             ui.add_space(SPACE_XS);
             self.song_list(ctx, ui, &hit.songs, Columns::BOTH);
+        }
+        if !self.episode_hits.is_empty() {
+            ui.add_space(SPACE_M);
+            section_label(ui, t(Key::PodcastEpisodes));
+            ui.add_space(SPACE_XS);
+            for (index, result) in self.episode_hits.clone().into_iter().enumerate() {
+                let song = hit.songs.iter().find(|song| result.matches(song)).cloned();
+                if self.episode_row(ctx, ui, &result.episode, Some(&result.show), song) {
+                    self.episode_hits[index].episode.state = "queued".into();
+                    self.spawn(ctx, move |client| {
+                        let outcome = client.fetch_episode_hit(&result);
+                        Msg::EpisodeReady(result.feed, result.episode.guid, outcome)
+                    });
+                }
+            }
         }
         if !self.podcast_hits.is_empty() {
             ui.add_space(SPACE_M);
@@ -5952,49 +6010,60 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         for episode in page.episodes.iter().take(100) {
             let song = self.podcast_songs.iter().find(|song| song.title == episode.title).cloned();
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::click());
-            let current = song.as_ref().is_some_and(|song| self.now_playing.as_ref().is_some_and(|now| now.id == song.id));
-            if response.hovered() || response.is_pointer_button_down_on() {
-                ui.painter().rect_filled(rect, RADIUS_S, hover_fill());
-            }
-            let action = egui::Rect::from_center_size(rect.right_center() - egui::vec2(28.0, 0.0), egui::vec2(44.0, 44.0));
-            let width = action.left() - rect.left() - SPACE_M * 2.0;
-            let color = if current { ACCENT } else if song.is_some() { TEXT } else { TEXT_WEAK };
-            let title_line = text_line(ui, &episode.title, width, font(TEXT_BODY), color, egui::Align::Min);
-            let mut meta = Vec::new();
-            if episode.date > 0 {
-                meta.push(day_of(episode.date));
-            }
-            if episode.duration > 0 {
-                meta.push(format!("{} min", (episode.duration + 30) / 60));
-            }
-            let meta_line = text_line(ui, &meta.join(" · "), width, font(TEXT_SMALL), text_faint(), egui::Align::Min);
-            let top = rect.center().y - (title_line.size().y + 2.0 + meta_line.size().y) / 2.0;
-            let title_height = title_line.size().y;
-            ui.painter().galley(egui::pos2(rect.left() + SPACE_M, top), title_line, color);
-            ui.painter().galley(egui::pos2(rect.left() + SPACE_M, top + title_height + 2.0), meta_line, text_faint());
-            match (&song, episode.state.as_str()) {
-                (Some(_), _) => paint_icon(ui.painter(), if current && self.playback.playing { Icon::Pause } else { Icon::Play }, action.center(), ICON, ACCENT),
-                (None, "queued" | "loading" | "done") => {
-                    egui::Spinner::new().size(18.0).color(ACCENT).paint_at(ui, egui::Rect::from_center_size(action.center(), egui::vec2(18.0, 18.0)));
-                }
-                _ => paint_icon(ui.painter(), Icon::Download, action.center(), ICON, TEXT),
-            }
-            if response.clicked() {
-                match song {
-                    Some(_) if current => self.toggle_play(ctx),
-                    Some(song) => self.play_from(ctx, std::slice::from_ref(&song), 0),
-                    None if matches!(episode.state.as_str(), "" | "failed") => {
-                        let (feed, guid) = (feed.clone(), episode.guid.clone());
-                        self.spawn(ctx, move |client| {
-                            let _ = client.podcast_episode(&feed, &guid);
-                            Msg::PodcastPage(feed.clone(), client.podcast(&feed))
-                        });
+            if self.episode_row(ctx, ui, episode, None, song) {
+                let (feed, guid) = (feed.clone(), episode.guid.clone());
+                self.spawn(ctx, move |client| {
+                    if let Err(error) = client.podcast_episode(&feed, &guid) {
+                        return Msg::Error(error);
                     }
-                    None => {}
-                }
+                    Msg::PodcastPage(feed.clone(), client.podcast(&feed))
+                });
             }
         }
+    }
+
+    /// Play a library match directly. Return true for a new download request.
+    fn episode_row(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, episode: &api::Episode, show: Option<&str>, song: Option<Song>) -> bool {
+        let height = if show.is_some() { 82.0 } else { 64.0 };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
+        let current = song.as_ref().is_some_and(|song| self.now_playing.as_ref().is_some_and(|now| now.id == song.id));
+        if response.hovered() || response.is_pointer_button_down_on() {
+            ui.painter().rect_filled(rect, RADIUS_S, hover_fill());
+        }
+        let action = egui::Rect::from_center_size(rect.right_center() - egui::vec2(28.0, 0.0), egui::vec2(44.0, 44.0));
+        let width = action.left() - rect.left() - SPACE_M * 2.0;
+        let color = if current { ACCENT } else if song.is_some() { TEXT } else { TEXT_WEAK };
+        let mut title = egui::text::LayoutJob::simple_singleline(episode.title.clone(), font(TEXT_BODY), color);
+        title.wrap.max_width = width.max(1.0);
+        title.wrap.max_rows = if show.is_some() { 2 } else { 1 };
+        let title_line = ui.painter().layout_job(title);
+        let mut meta: Vec<String> = show.into_iter().map(str::to_owned).collect();
+        if episode.date > 0 {
+            meta.push(day_of(episode.date));
+        }
+        if episode.duration > 0 {
+            meta.push(format!("{} min", (episode.duration + 30) / 60));
+        }
+        let meta_line = text_line(ui, &meta.join(" · "), width, font(TEXT_SMALL), text_faint(), egui::Align::Min);
+        let top = rect.center().y - (title_line.size().y + 2.0 + meta_line.size().y) / 2.0;
+        let title_height = title_line.size().y;
+        ui.painter().galley(egui::pos2(rect.left() + SPACE_M, top), title_line, color);
+        ui.painter().galley(egui::pos2(rect.left() + SPACE_M, top + title_height + 2.0), meta_line, text_faint());
+        match (&song, episode.state.as_str()) {
+            (Some(_), _) => paint_icon(ui.painter(), if current && self.playback.playing { Icon::Pause } else { Icon::Play }, action.center(), ICON, ACCENT),
+            (None, "queued" | "loading" | "done") => {
+                egui::Spinner::new().size(18.0).color(ACCENT).paint_at(ui, egui::Rect::from_center_size(action.center(), egui::vec2(18.0, 18.0)));
+            }
+            _ => paint_icon(ui.painter(), Icon::Download, action.center(), ICON, TEXT),
+        }
+        if response.clicked() {
+            match song {
+                Some(_) if current => self.toggle_play(ctx),
+                Some(song) => self.play_from(ctx, std::slice::from_ref(&song), 0),
+                None => return matches!(episode.state.as_str(), "" | "failed"),
+            }
+        }
+        false
     }
 
     fn podcast_has(&self, title: &str) -> bool {
