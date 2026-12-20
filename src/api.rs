@@ -5,7 +5,11 @@
 //!   * the Subsonic token (`t`/`s` from the password) - Navidrome's own login,
 //!   * optional static headers of any name (e.g. `X-Api-Key`) and/or HTTP
 //!     Basic for the proxy.
+//!
+//! Or, when the server offers it, one account for both: an OpenID Connect
+//! sign-in whose Bearer token goes on every request (see `auth`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +39,10 @@ pub struct Settings {
     pub downloads: bool,
     /// English, German, or whatever the system speaks.
     pub language: crate::i18n::Choice,
+    /// Signed in with the server's account instead of the password: its
+    /// tokens. `user` is then the Navidrome user the server named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<crate::auth::Account>,
 }
 
 fn on() -> bool {
@@ -471,6 +479,9 @@ pub struct SearchHit {
 pub struct Client {
     http: reqwest::blocking::Client,
     settings: Settings,
+    /// The account's tokens when signed in with the server's account, shared
+    /// by every client of the login (a reconnect keeps the rotated ones).
+    session: Arc<crate::auth::Session>,
 }
 
 fn text(value: Option<&Value>) -> String {
@@ -485,9 +496,14 @@ fn number(value: Option<&Value>) -> u64 {
 }
 
 impl Client {
-    /// The gate's headers and Basic credentials on `request`; rows with an
-    /// empty name or value are skipped.
-    fn gate(&self, mut request: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+    /// The credentials for the music server on `request`, the one place they
+    /// are added: the account's Bearer token (`token`), or else the gate's
+    /// headers and Basic credentials (rows with an empty name or value are
+    /// skipped). Never both: Basic uses the Authorization header too.
+    fn gate(&self, mut request: reqwest::blocking::RequestBuilder, token: Option<&str>) -> reqwest::blocking::RequestBuilder {
+        if let Some(token) = token {
+            return request.bearer_auth(token);
+        }
         for header in &self.settings.headers {
             let name = header.name.trim();
             if !name.is_empty() && !header.value.is_empty() {
@@ -505,18 +521,39 @@ impl Client {
         self.settings.base.trim_end_matches('/').to_owned()
     }
 
-    /// A GET or POST to `url` beside the music server, with the gate's credentials.
+    /// A GET or POST to `url` beside the music server, to go out through
+    /// [`Client::send`] or [`Client::gate_json`], which add the credentials.
     pub fn get(&self, url: &str) -> reqwest::blocking::RequestBuilder {
-        self.gate(self.http.get(url))
+        self.http.get(url)
     }
 
     pub fn post(&self, url: &str) -> reqwest::blocking::RequestBuilder {
-        self.gate(self.http.post(url))
+        self.http.post(url)
+    }
+
+    /// Send `request` to the music server with its credentials. With an
+    /// account the token is refreshed first when it runs out within a
+    /// minute; when the gate still answers 401 it is refreshed (unless another
+    /// request just did) and the request goes once more.
+    pub fn send(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::Result<reqwest::blocking::Response> {
+        let Some(token) = self.session.token(&self.http) else {
+            return self.gate(request, None).send();
+        };
+        let again = request.try_clone();
+        let response = self.gate(request, Some(&token)).send()?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(again) = again {
+                if let Some(fresh) = self.session.refresh_after(&self.http, &token) {
+                    return self.gate(again, Some(&fresh)).send();
+                }
+            }
+        }
+        Ok(response)
     }
 
     /// Send `request`; its JSON answer, or the server's error text.
     pub fn gate_json(&self, request: reqwest::blocking::RequestBuilder) -> Result<Value, String> {
-        let response = request.send().map_err(|error| prefixed(Key::SpeakersPrefix, error))?;
+        let response = self.send(request).map_err(|error| prefixed(Key::SpeakersPrefix, error))?;
         let status = response.status();
         let value: Value = response.json().unwrap_or(Value::Null);
         if !status.is_success() {
@@ -535,8 +572,7 @@ impl Client {
     /// but a successful JSON list (a 404, the gate's error page) means absent.
     pub fn extensions(&self) -> Extensions {
         let answers = |path: &str| {
-            self.get(&format!("{}/{path}", self.base()))
-                .send()
+            self.send(self.get(&format!("{}/{path}", self.base())))
                 .ok()
                 .filter(|response| response.status().is_success())
                 .and_then(|response| response.json::<Value>().ok())
@@ -545,14 +581,23 @@ impl Client {
         Extensions { requests: answers("klang-requests/"), echo: answers("klang-echo/speakers") }
     }
 
+    /// A client with its own session from `settings.account` (tests, tools).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(settings: Settings) -> Result<Self, String> {
+        let session = Arc::new(crate::auth::Session::new(settings.account.clone()));
+        Self::with_session(settings, session)
+    }
+
+    /// A client whose account tokens live in `session` (the app's, which
+    /// stores refreshed ones); `settings.account` is not looked at.
+    pub fn with_session(settings: Settings, session: Arc<crate::auth::Session>) -> Result<Self, String> {
         let http = http_builder()
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))
             .user_agent("klang/0.1")
             .build()
             .map_err(|error| format!("http client: {error}"))?;
-        Ok(Self { http, settings })
+        Ok(Self { http, settings, session })
     }
 
     fn request(&self, endpoint: &str, extra: &[(&str, String)]) -> Result<Value, String> {
@@ -573,10 +618,7 @@ impl Client {
             url.push_str(&urlencode(value));
         }
 
-        let mut request = self.http.get(url);
-        request = self.gate(request);
-
-        let response = request.send().map_err(|error| format!("{endpoint}: {error}"))?;
+        let response = self.send(self.http.get(url)).map_err(|error| format!("{endpoint}: {error}"))?;
         let status = response.status();
         let body = response.bytes().map_err(|error| format!("{endpoint}: {error}"))?;
         if !status.is_success() {
@@ -831,11 +873,9 @@ impl Client {
     /// so a broken-off download never looks finished).
     pub fn download_file(&self, song_id: &str, path: &std::path::Path) -> Result<u64, String> {
         let url = self.url("download", &[("id", song_id.to_string())]);
+        // Offline downloads may run long on mobile data.
         let mut response = self
-            .gate(self.http.get(url))
-            // Offline downloads may run long on mobile data.
-            .timeout(std::time::Duration::from_secs(3 * 3600))
-            .send()
+            .send(self.http.get(url).timeout(std::time::Duration::from_secs(3 * 3600)))
             .map_err(|error| format!("download: {error}"))?;
         if !response.status().is_success() {
             return Err(format!("download: HTTP {}", response.status()));
@@ -873,13 +913,13 @@ impl Client {
                 }
                 std::thread::sleep(Duration::from_secs((1u64 << failures.min(3)).min(8)));
             }
-            let mut request = self.gate(self.http.get(&url));
+            let mut request = self.http.get(&url);
             request = if whole {
                 request.timeout(Duration::from_secs(3 * 3600))
             } else {
                 request.timeout(Duration::from_secs(45)).header("Range", format!("bytes={have}-{}", have + PIECE - 1))
             };
-            let mut response = match request.send() {
+            let mut response = match self.send(request) {
                 Ok(response) => response,
                 Err(error) => {
                     last_error = format!("stream: {error}");
@@ -1248,11 +1288,7 @@ impl Client {
             None => ("artist", serde_json::json!({ "name": artist })),
         };
         let url = format!("{}/klang-requests/{path}", self.settings.base.trim_end_matches('/'));
-        let response = self
-            .gate(self.http.post(url))
-            .json(&body)
-            .send()
-            .map_err(|error| prefixed(Key::WishPrefix, error))?;
+        let response = self.send(self.http.post(url).json(&body)).map_err(|error| prefixed(Key::WishPrefix, error))?;
         if !response.status().is_success() {
             return Err(prefixed(Key::WishPrefix, format!("HTTP {}", response.status())));
         }
@@ -1346,7 +1382,7 @@ impl Client {
     /// The server's recent wishes and how far each got.
     pub fn requests(&self) -> Result<Vec<Request>, String> {
         let url = format!("{}/klang-requests/", self.settings.base.trim_end_matches('/'));
-        let response = self.gate(self.http.get(url)).send().map_err(|error| prefixed(Key::WishesPrefix, error))?;
+        let response = self.send(self.http.get(url)).map_err(|error| prefixed(Key::WishesPrefix, error))?;
         if !response.status().is_success() {
             return Err(prefixed(Key::WishesPrefix, format!("HTTP {}", response.status())));
         }
@@ -1358,7 +1394,7 @@ impl Client {
     /// `klang-requests` extension, else built from Navidrome's recently played albums.
     pub fn history(&self) -> Result<Vec<Recent>, String> {
         let url = format!("{}/klang-requests/history", self.settings.base.trim_end_matches('/'));
-        if let Ok(response) = self.gate(self.http.get(url)).send() {
+        if let Ok(response) = self.send(self.http.get(url)) {
             if response.status().is_success() {
                 if let Ok(value) = response.json::<Value>() {
                     return Ok(value
@@ -1391,7 +1427,7 @@ impl Client {
     pub fn remember(&self, recent: &Recent) -> Result<(), String> {
         let url = format!("{}/klang-requests/history", self.settings.base.trim_end_matches('/'));
         let body = serde_json::json!({ "kind": recent.kind, "id": recent.id, "name": recent.name, "cover": recent.cover });
-        self.gate(self.http.post(url)).json(&body).send().map_err(|error| error.to_string())?;
+        self.send(self.http.post(url).json(&body)).map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -1452,9 +1488,7 @@ impl Client {
             url.push('=');
             url.push_str(&urlencode(value));
         }
-        let mut request = self.http.get(url);
-        request = self.gate(request);
-        let response = request.send().map_err(|error| format!("{endpoint}: {error}"))?;
+        let response = self.send(self.http.get(url)).map_err(|error| format!("{endpoint}: {error}"))?;
         if !response.status().is_success() {
             return Err(format!("{endpoint}: HTTP {}", response.status()));
         }
@@ -1591,7 +1625,7 @@ fn loose(text: &str) -> String {
         .collect()
 }
 
-fn urlencode(value: &str) -> String {
+pub(crate) fn urlencode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -1651,7 +1685,220 @@ mod settings_tests {
         let settings: Settings = serde_json::from_str(raw).unwrap();
         assert_eq!(settings.base, "https://m.example");
         assert!(!settings.downloads);
-        assert!(!serde_json::to_string(&settings).unwrap().contains("speakers"));
+        assert!(settings.account.is_none());
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(!saved.contains("speakers"));
+        // Without an account the file looks as it always did.
+        assert!(!saved.contains("account"));
+    }
+
+    #[test]
+    fn account_round_trips() {
+        let raw = r#"{"base":"https://m.example","user":"jeremy","account":{"issuer":"https://auth.example",
+            "client_id":"klang","token_endpoint":"https://auth.example/api/oidc/token","access_token":"a",
+            "refresh_token":"r","expires_at":1700000000,"name":"jerematix","later_field":1}}"#;
+        let settings: Settings = serde_json::from_str(raw).unwrap();
+        let account = settings.account.clone().unwrap();
+        assert_eq!((account.refresh_token.as_str(), account.expires_at, account.name.as_str()), ("r", 1_700_000_000, "jerematix"));
+        let again: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(again.account, Some(account));
+    }
+}
+
+/// Account mode against a gate and a token endpoint on this machine.
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::auth::{Account, Session};
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    type Handler = dyn Fn(&str, &str) -> (u16, String) + Send + Sync;
+
+    /// An HTTP server on 127.0.0.1 answering every request with `handler(head, body)`.
+    fn serve(handler: Arc<Handler>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let handler = handler.clone();
+                std::thread::spawn(move || {
+                    let mut data = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let (head, body) = loop {
+                        let count = stream.read(&mut buffer).unwrap_or(0);
+                        data.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&data[..end]).to_string();
+                            let length: usize = head
+                                .lines()
+                                .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                                .unwrap_or(0);
+                            while data.len() < end + 4 + length {
+                                let count = stream.read(&mut buffer).unwrap_or(0);
+                                if count == 0 {
+                                    break;
+                                }
+                                data.extend_from_slice(&buffer[..count]);
+                            }
+                            break (head, String::from_utf8_lossy(&data[end + 4..]).to_string());
+                        }
+                        if count == 0 {
+                            return;
+                        }
+                    };
+                    let (status, reply) = handler(&head, &body);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    const PING: &str = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","serverVersion":"0.58.0"}}"#;
+
+    /// The gate lets the newest access token through; the token endpoint
+    /// hands out a1/r1 → a2/r2 → … and takes each refresh token once.
+    struct Issuer {
+        base: String,
+        refreshes: Arc<AtomicUsize>,
+        heads: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn issuer() -> Issuer {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let (counter, seen) = (refreshes.clone(), heads.clone());
+        let base = serve(Arc::new(move |head: &str, body: &str| {
+            seen.lock().unwrap().push(head.to_owned());
+            let generation = counter.load(Ordering::SeqCst);
+            if head.starts_with("POST /token") {
+                let wanted = format!("refresh_token=r{generation}");
+                if !body.contains("grant_type=refresh_token") || !body.contains("client_id=klang") || !body.split('&').any(|pair| pair == wanted) {
+                    return (400, r#"{"error":"invalid_grant","error_description":"rotated"}"#.into());
+                }
+                let next = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                // Slow enough that parallel requests pile up behind one refresh.
+                std::thread::sleep(Duration::from_millis(150));
+                return (200, format!(r#"{{"access_token":"a{next}","refresh_token":"r{next}","expires_in":3600,"token_type":"bearer"}}"#));
+            }
+            if head.to_lowercase().contains(&format!("authorization: bearer a{generation}\r")) || head.to_lowercase().ends_with(&format!("authorization: bearer a{generation}")) {
+                (200, PING.into())
+            } else {
+                (401, r#"{"error":"invalid_token"}"#.into())
+            }
+        }));
+        Issuer { base, refreshes, heads }
+    }
+
+    fn account(base: &str, generation: usize, expires_in: i64) -> Account {
+        Account {
+            issuer: base.into(),
+            client_id: "klang".into(),
+            token_endpoint: format!("{base}/token"),
+            access_token: format!("a{generation}"),
+            refresh_token: format!("r{generation}"),
+            expires_at: (crate::auth::now() as i64 + expires_in) as u64,
+            name: "jerematix".into(),
+        }
+    }
+
+    fn client(base: &str, session: Arc<Session>) -> Client {
+        let settings = Settings {
+            base: base.into(),
+            user: "jeremy".into(),
+            headers: vec![Header { name: "X-Api-Key".into(), value: "old-key".into() }],
+            basic_user: "gate".into(),
+            basic_password: "pw".into(),
+            ..Default::default()
+        };
+        Client::with_session(settings, session).unwrap()
+    }
+
+    #[test]
+    fn a_401_refreshes_once_retries_and_stores_the_rotated_token() {
+        let issuer = issuer();
+        let stored: Arc<Mutex<Vec<Option<Account>>>> = Arc::default();
+        let keep = stored.clone();
+        // a0 is what the gate takes, and it has long to go: no refresh.
+        let session = Arc::new(Session::new(Some(account(&issuer.base, 0, 3000))).persisting(move |account| keep.lock().unwrap().push(account.cloned())));
+        let client = client(&issuer.base, session.clone());
+        assert_eq!(client.ping().unwrap(), "0.58.0");
+        assert_eq!(issuer.refreshes.load(Ordering::SeqCst), 0, "a valid token needs no refresh");
+        assert!(stored.lock().unwrap().is_empty());
+
+        // A token the gate refuses although it has not run out: 401, one refresh, the request again.
+        session.set(Some(Account { access_token: "revoked".into(), ..account(&issuer.base, 0, 3000) }));
+        assert_eq!(client.ping().unwrap(), "0.58.0");
+        assert_eq!(issuer.refreshes.load(Ordering::SeqCst), 1);
+        let now = session.account().unwrap();
+        assert_eq!((now.access_token.as_str(), now.refresh_token.as_str()), ("a1", "r1"));
+        // The rotated refresh token was handed over to be stored at once.
+        assert_eq!(stored.lock().unwrap().last().cloned().flatten().map(|a| a.refresh_token), Some("r1".into()));
+
+        // In account mode neither the gate's headers nor Basic go along, but u does.
+        let heads = issuer.heads.lock().unwrap().clone();
+        let last = heads.iter().rev().find(|head| head.starts_with("GET /rest/ping")).unwrap().to_lowercase();
+        assert!(last.contains("authorization: bearer a1"), "{last}");
+        assert!(!last.contains("x-api-key") && !last.contains("basic"), "{last}");
+        assert!(last.contains("u=jeremy"), "{last}");
+    }
+
+    #[test]
+    fn parallel_requests_share_one_refresh() {
+        let issuer = issuer();
+        // Runs out in 30 s: refreshed before it is sent, by one thread only.
+        let session = Arc::new(Session::new(Some(account(&issuer.base, 0, 30))));
+        let client = Arc::new(client(&issuer.base, session.clone()));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let client = client.clone();
+                std::thread::spawn(move || client.ping())
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().unwrap(), "0.58.0");
+        }
+        assert_eq!(issuer.refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(session.account().unwrap().refresh_token, "r1");
+    }
+
+    #[test]
+    fn a_refused_refresh_signs_out() {
+        let issuer = issuer();
+        let stored: Arc<Mutex<Vec<Option<Account>>>> = Arc::default();
+        let keep = stored.clone();
+        // A refresh token the issuer no longer takes, and a token the gate refuses.
+        let dead = Account { access_token: "revoked".into(), refresh_token: "r-dead".into(), ..account(&issuer.base, 0, 3000) };
+        let session = Arc::new(Session::new(Some(dead)).persisting(move |account| keep.lock().unwrap().push(account.cloned())));
+        let client = client(&issuer.base, session.clone());
+        let error = client.ping().unwrap_err();
+        assert!(error.contains("401"), "{error}");
+        assert!(!session.active());
+        assert!(session.take_expired());
+        assert!(!session.take_expired(), "said once");
+        assert_eq!(*stored.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn password_mode_sends_the_gate() {
+        let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = heads.clone();
+        let base = serve(Arc::new(move |head: &str, _body: &str| {
+            seen.lock().unwrap().push(head.to_lowercase());
+            (200, PING.into())
+        }));
+        let client = client(&base, Arc::new(Session::new(None)));
+        client.ping().unwrap();
+        let head = heads.lock().unwrap()[0].clone();
+        assert!(head.contains("x-api-key: old-key") && head.contains("authorization: basic"), "{head}");
+        assert!(!head.contains("bearer"), "{head}");
     }
 }
 

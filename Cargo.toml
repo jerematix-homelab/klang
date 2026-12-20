@@ -20,6 +20,10 @@ serde_json = "1"
 dirs = "6"
 # The system language, for English or German (macOS, iOS and Android).
 sys-locale = "0.3"
+# Account login (OpenID Connect): PKCE's S256, base64url, random verifier and state.
+sha2 = "0.11"
+base64 = "0.23"
+getrandom = "0.4"
 
 # Desktop draws with OpenGL; phones with wgpu (Metal on iOS, Vulkan/GLES on
 # Android), and Android starts through a NativeActivity.

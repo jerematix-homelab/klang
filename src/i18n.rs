@@ -227,6 +227,30 @@ pub enum Key {
     NoSpeakers,
     SignInFirst,
     PlaySomethingFirst,
+    /// The login's main button when the server offers account login.
+    SignInWithAccount,
+    AccountHint,
+    /// The Navidrome password form, folded under the account button.
+    SignInWithPassword,
+    Or,
+    WaitingForBrowser,
+    Cancel,
+    /// The refresh token was refused: back at the login.
+    SignInAgain,
+    SessionExpired,
+    AccountPrefix,
+    AccountFailed,
+    AccountDenied,
+    AccountStateMismatch,
+    AccountNoCode,
+    AccountUnavailable,
+    /// The page the browser shows after the desktop sign-in, and its time limit.
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    BrowserDone,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    BrowserFailed,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    AccountTimeout,
 }
 
 /// The text for `key` in the current language.
@@ -377,6 +401,23 @@ fn german(key: Key) -> &'static str {
         NoSpeakers => "Der Server kennt noch keine Lautsprecher.",
         SignInFirst => "Erst anmelden",
         PlaySomethingFirst => "Erst etwas abspielen, dann auf einen Lautsprecher schicken",
+        SignInWithAccount => "Mit Server-Konto anmelden",
+        AccountHint => "Die Anmeldung deines Servers öffnet sich im Browser, mit Zwei-Faktor wie gewohnt.",
+        SignInWithPassword => "Mit Navidrome-Passwort anmelden",
+        Or => "oder",
+        WaitingForBrowser => "Anmeldung im Browser…",
+        Cancel => "Abbrechen",
+        SignInAgain => "Bitte neu anmelden",
+        SessionExpired => "Die Anmeldung ist abgelaufen oder wurde widerrufen.",
+        AccountPrefix => "Server-Konto",
+        AccountFailed => "Anmeldung mit dem Server-Konto hat nicht geklappt",
+        AccountDenied => "Anmeldung abgelehnt",
+        AccountStateMismatch => "Die Antwort gehört zu keiner Anmeldung von hier (state)",
+        AccountNoCode => "Antwort ohne Code",
+        AccountUnavailable => "Der Server bietet keine Anmeldung mit Konto an",
+        BrowserDone => "Angemeldet. Zurück zu klang.",
+        BrowserFailed => "Anmeldung abgebrochen. Zurück zu klang.",
+        AccountTimeout => "Keine Antwort aus dem Browser (5 Minuten)",
     }
 }
 
@@ -520,6 +561,23 @@ fn english(key: Key) -> &'static str {
         NoSpeakers => "The server knows no speakers yet.",
         SignInFirst => "Sign in first",
         PlaySomethingFirst => "Play something first, then send it to a speaker",
+        SignInWithAccount => "Sign in with server account",
+        AccountHint => "Your server's sign-in opens in the browser, two-factor and all.",
+        SignInWithPassword => "Sign in with Navidrome password",
+        Or => "or",
+        WaitingForBrowser => "Signing in in the browser…",
+        Cancel => "Cancel",
+        SignInAgain => "Please sign in again",
+        SessionExpired => "The sign-in ran out or was revoked.",
+        AccountPrefix => "Server account",
+        AccountFailed => "Signing in with the server account didn't work",
+        AccountDenied => "Sign-in declined",
+        AccountStateMismatch => "The answer belongs to no sign-in from here (state)",
+        AccountNoCode => "Answer without a code",
+        AccountUnavailable => "The server offers no account sign-in",
+        BrowserDone => "Signed in. Back to klang.",
+        BrowserFailed => "Sign-in cancelled. Back to klang.",
+        AccountTimeout => "No answer from the browser within 5 minutes",
     }
 }
 
@@ -621,6 +679,11 @@ pub fn year_in_catalogue(year: &str) -> String {
 /// " · 3 schon auf dem Server", after an album's track count.
 pub fn already_on_server(count: usize) -> String {
     if de() { format!(" · {count} schon auf dem Server") } else { format!(" · {count} already on the server") }
+}
+
+/// "Angemeldet als jerematix", in the settings.
+pub fn signed_in_as(name: &str) -> String {
+    if de() { format!("Angemeldet als {name}") } else { format!("Signed in as {name}") }
 }
 
 /// A failed request to an extension: "Wunsch: HTTP 502".
