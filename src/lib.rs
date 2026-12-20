@@ -2202,10 +2202,22 @@ fn write_settings_file(raw: &str) {
     }
 }
 
-/// The account's tokens changed on a request thread (a refresh rotated the
-/// refresh token, or the server refused it): into settings.json at once, the
-/// rest of the file as the app last wrote it. Otherwise the next start would
-/// hold a dead refresh token.
+#[cfg(target_os = "ios")]
+const SERVICE: &str = "cloud.laudinger.klang.oidc";
+
+#[cfg(target_os = "ios")]
+fn store_account(base: &str, account: Option<&auth::Account>) {
+    use security_framework::passwords::*;
+    if let Some(account) = account {
+        if let Ok(bytes) = serde_json::to_vec(account) {
+            let _ = set_generic_password(SERVICE, base, &bytes);
+        }
+    } else {
+        let _ = delete_generic_password(SERVICE, base);
+    }
+}
+
+/// The refresh token rotates, so save its replacement before the next request.
 fn persist_account(account: Option<&auth::Account>) {
     let _file = SETTINGS_FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(mut value) = std::fs::read_to_string(settings_path())
@@ -2213,6 +2225,11 @@ fn persist_account(account: Option<&auth::Account>) {
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
     else {
         return;
+    };
+    #[cfg(target_os = "ios")]
+    let account = {
+        if let Some(base) = value["base"].as_str() { store_account(base, account); }
+        None::<&auth::Account>
     };
     let Some(fields) = value.as_object_mut() else { return };
     match account.and_then(|account| serde_json::to_value(account).ok()) {
@@ -2238,6 +2255,17 @@ impl App {
             .unwrap_or_else(|| Settings { downloads: true, ..Settings::default() });
         let mut settings = settings;
         settings.migrate();
+        #[cfg(target_os = "ios")]
+        if settings.account.is_none() && settings.password.is_empty() && !settings.base.is_empty() {
+            settings.account = security_framework::passwords::get_generic_password(SERVICE, &settings.base)
+                .ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        }
+        if settings.account.is_some() {
+            settings.password.clear();
+            settings.headers.clear();
+            settings.basic_user.clear();
+            settings.basic_password.clear();
+        }
         i18n::set(settings.language.lang());
         let (tx, rx) = channel();
         let gateway = settings.has_gate();
@@ -2350,9 +2378,16 @@ impl App {
     }
 
     fn save_settings(&self) {
+        let account = self.session.lock();
         let _file = SETTINGS_FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // The account as it is now: a refresh may have rotated its tokens.
-        let settings = Settings { account: self.session.account(), ..self.settings.clone() };
+        #[cfg(target_os = "ios")]
+        let account = {
+            store_account(&self.settings.base, account.as_ref());
+            None
+        };
+        #[cfg(not(target_os = "ios"))]
+        let account = account.clone();
+        let settings = Settings { account, ..self.settings.clone() };
         if let Ok(raw) = serde_json::to_string_pretty(&settings) {
             write_settings_file(&raw);
         }
@@ -2425,9 +2460,10 @@ impl App {
     fn spawn_free(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Msg + Send + 'static) {
         let tx = self.tx.clone();
         self.loading += 1;
-        ctx.request_repaint();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(work());
+            ctx.request_repaint();
         });
     }
 
@@ -3553,7 +3589,9 @@ impl App {
                     self.reconnect_at = Some(ctx.input(|i| i.time) + wait);
                     self.status = Some(i18n::retry_in(human_error(&error), wait));
                 }
-                Msg::Sso(base, sso) => self.sso = Some((base, sso)),
+                Msg::Sso(base, sso) => {
+                    if base == self.sso_asked { self.sso = Some((base, sso)); }
+                }
                 Msg::History(recent) => self.recent = recent,
                 Msg::CatalogueArtistPage(id, Ok(page)) => {
                     if matches!(&self.view, View::CatalogueArtist { id: open, .. } if *open == id) {
@@ -4314,8 +4352,7 @@ impl App {
     }
 
     fn login_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.ask_sso(ctx);
-        let offered = self.account_offered();
+
         let width = LOGIN_WIDTH.min(ui.available_width());
         ui.set_width(width);
         ui.spacing_mut().item_spacing = egui::vec2(SPACE_M, 6.0);
@@ -4338,6 +4375,8 @@ impl App {
         let mut submit = false;
         ui.add_space(SPACE_XL);
         submit |= login_field(ui, "Server", &mut self.settings.base, false, "https://music.example.org");
+        self.ask_sso(ctx);
+        let offered = self.account_offered();
         if offered {
             // The server has one account for everything: that leads, the
             // Navidrome password waits folded underneath.
@@ -4374,12 +4413,19 @@ impl App {
             }
             submit = connect || (submit && self.show_password_form);
         } else {
-            submit |= self.password_fields(ui);
+            submit = self.password_fields(ui);
+            if !self.sso_asked.is_empty() && self.sso.is_none() { ui.spinner(); }
+            if matches!(self.sso, Some((_, None))) && quiet_link(ui, "OIDC ↻").clicked() {
+                self.sso_asked.clear();
+                self.sso = None;
+                ctx.request_repaint();
+            }
             self.login_error_box(ui);
             ui.add_space(SPACE_XL);
             submit |= accent_button(ui, None, t(Key::Connect), ui.available_width()).clicked();
         }
         if submit {
+            if self.signing_in.take().is_some() { auth::cancel(); }
             // The password form signs in without the account.
             if self.session.active() {
                 self.session.set(None);
@@ -4440,10 +4486,10 @@ impl App {
 
     /// Whether the address in the form offers account login (and this device can use it).
     fn account_offered(&self) -> bool {
-        let base = self.settings.base.trim().trim_end_matches('/');
+        let Some(base) = auth::server(&self.settings.base) else { return false };
         auth::SUPPORTED
             && self.tv.is_none()
-            && self.sso.as_ref().is_some_and(|(asked, sso)| asked == base && sso.is_some())
+            && self.sso.as_ref().is_some_and(|(asked, sso)| asked == &base && sso.is_some())
     }
 
     /// Ask the server in the form whether it offers account login: at once
@@ -4452,30 +4498,23 @@ impl App {
         if !auth::SUPPORTED || self.tv.is_some() {
             return;
         }
-        let base = self.settings.base.trim().trim_end_matches('/').to_owned();
-        if base == self.sso_asked {
-            return;
-        }
+        let base = auth::server(&self.settings.base).unwrap_or_default();
         let now = ctx.input(|i| i.time);
-        let fresh = self.sso_asked.is_empty() && self.sso_typed.0.is_empty();
-        if !fresh {
-            if self.sso_typed.0 != base {
-                self.sso_typed = (base, now);
-                ctx.request_repaint_after(std::time::Duration::from_millis(700));
-                return;
-            }
-            if now - self.sso_typed.1 < 0.7 {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.7 - (now - self.sso_typed.1)));
-                return;
-            }
+        if self.sso_typed.0 != base {
+            if self.signing_in.take().is_some() { auth::cancel(); }
+            self.sso_typed = (base.clone(), now);
+            self.sso_asked.clear();
+            self.sso = None;
+            self.show_password_form = false;
+        }
+        if base.is_empty() || base == self.sso_asked { return; }
+        let delay = 0.45 - (now - self.sso_typed.1);
+        if delay > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
+            return;
         }
         self.sso_asked = base.clone();
-        self.sso_typed = (base.clone(), now);
-        let host = base.split_once("://").map_or("", |(_, rest)| rest);
-        if !(base.starts_with("https://") || base.starts_with("http://")) || !host.contains('.') {
-            self.sso = Some((base, None));
-            return;
-        }
+        ctx.request_repaint();
         self.spawn_free(ctx, move || {
             let sso = auth::probe(&base);
             Msg::Sso(base, sso)
@@ -4485,7 +4524,8 @@ impl App {
     /// Sign in with the server's account in the browser; the outcome comes
     /// back to `account_events`.
     fn start_sign_in(&mut self, ctx: &egui::Context) {
-        let base = self.settings.base.trim().trim_end_matches('/').to_owned();
+        let Some(base) = auth::server(&self.settings.base) else { return };
+        self.settings.base = base.clone();
         let (reply, answer) = channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -4506,7 +4546,12 @@ impl App {
                     self.signing_in = None;
                     match outcome {
                         Ok(signed_in) => {
-                            self.session.set(Some(signed_in.account));
+                            self.session.set(None);
+                            self.session = Arc::new(auth::Session::new(Some(signed_in.account)).persisting(persist_account));
+                            self.settings.password.clear();
+                            self.settings.basic_user.clear();
+                            self.settings.basic_password.clear();
+                            self.settings.headers.clear();
                             // Navidrome's name for the account: `u`, and whose playlists are mine.
                             self.settings.user = signed_in.user;
                             self.logged_in = true;

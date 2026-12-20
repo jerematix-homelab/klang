@@ -49,6 +49,7 @@ eframe = { version = "0.32", default-features = false, features = ["default_font
 wgpu = { version = "25", default-features = false, features = ["metal", "wgsl"] }
 # winit's window predates UIScene; it is handed to the scene by hand (see attach_to_scene).
 objc2 = "0.6"
+security-framework = "3"
 raw-window-handle = "0.6"
 # Blocks for MediaPlayer's remote commands (lock screen, Control Center).
 block2 = "0.6"

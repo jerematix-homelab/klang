@@ -586,6 +586,7 @@ impl Shot {
         // The fixture server was asked already and offers no account login.
         app.session = Arc::new(crate::auth::Session::new(None));
         app.sso_asked = app.settings.base.clone();
+        app.sso_typed.0 = app.settings.base.clone();
         app.sso = Some((app.settings.base.clone(), None));
         app.signing_in = None;
         app.show_password_form = false;

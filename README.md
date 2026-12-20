@@ -61,7 +61,7 @@ asks for its own credentials first, unfold **Gateway (optional)** and add them:
 | Gateway → Basic auth | sent as `Authorization: Basic …` when set |
 
 If the server offers account login (see below), the form leads with **Sign in
-with server account** and the password form folds away underneath it.
+with OIDC** and the password form folds away underneath it.
 
 The gate credentials go to your server only, never to the outside services
 below. Settings are stored in `~/Library/Application Support/klang/settings.json`
@@ -189,7 +189,7 @@ their shape; Navidrome should go by the gate. A token that runs out within a min
 before it is sent, and a 401 from the gate (`WWW-Authenticate: Bearer
 error="invalid_token"`) gets one refresh and the request once more. A refused
 refresh (`invalid_grant`, or 400/401 from the token endpoint) drops the tokens
-and shows the login with "Please sign in again". The tokens are kept in
+and shows the login with "Please sign in again". The tokens are kept in the iOS Keychain or, on desktop, in
 settings.json under `account`, a rotated refresh token at once; signing out
 forgets them.
 

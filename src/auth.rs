@@ -105,20 +105,10 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn random_text(bytes: usize) -> String {
+fn random_text(bytes: usize) -> Result<String, Failure> {
     let mut buffer = vec![0u8; bytes];
-    // Without the system's randomness there is no safe sign-in; the time
-    // stands in only so a broken source never panics the app.
-    if getrandom::fill(&mut buffer).is_err() {
-        let seed = format!("{:?}{}", SystemTime::now(), std::process::id());
-        buffer = Sha256::digest(seed.as_bytes())[..bytes.min(32)].to_vec();
-    }
-    b64(&buffer)
-}
-
-/// A fresh code verifier: 32 random bytes, 43 characters.
-pub fn pkce_verifier() -> String {
-    random_text(32)
+    getrandom::fill(&mut buffer).map_err(Failure::error)?;
+    Ok(b64(&buffer))
 }
 
 /// The S256 challenge of `verifier`: base64url of its SHA-256, no padding.
@@ -203,7 +193,15 @@ fn urldecode(text: &str) -> String {
 /// The authorization code from the redirect, after checking it answers the
 /// sign-in that sent `state`.
 pub fn parse_callback(url: &str, state: &str) -> Result<String, Callback> {
+    let target = url.split('?').next().unwrap_or_default();
+    if !matches!(target, "/callback" | "http://127.0.0.1:53683/callback" | "klang://oauth/callback")
+        || url.contains('#') || state.is_empty() {
+        return Err(Callback::StateMismatch);
+    }
     let pairs = query_pairs(url);
+    if ["state", "code", "error"].iter().any(|name| pairs.iter().filter(|(k, _)| k == name).count() > 1) {
+        return Err(Callback::StateMismatch);
+    }
     let get = |name: &str| pairs.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
     if get("state") != Some(state) {
         return Err(Callback::StateMismatch);
@@ -223,11 +221,24 @@ pub fn parse_callback(url: &str, state: &str) -> Result<String, Callback> {
 
 fn http() -> reqwest::blocking::Client {
     crate::api::http_builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(8))
         .user_agent("klang/0.1")
         .build()
         .unwrap_or_default()
+}
+
+/// Normalize the address once for discovery, the browser and the API.
+pub fn server(input: &str) -> Option<String> {
+    let input = input.trim();
+    let raw = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
+    let url = reqwest::Url::parse(&raw).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some() || !url.host_str()?.contains('.') {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Whether the server offers account login: `{base}/_gate/sso` answers with
@@ -247,7 +258,13 @@ pub fn probe(base: &str) -> Option<Sso> {
         scope: field("scope"),
     };
     let scope = if sso.scope.is_empty() { "openid profile groups offline_access".to_owned() } else { sso.scope.clone() };
-    (sso.issuer.starts_with("http") && !sso.client_id.is_empty()).then_some(Sso { scope, ..sso })
+    let issuer = server(&sso.issuer)?;
+    // Only the two home music hosts may receive a Pforte music token.
+    if reqwest::Url::parse(&issuer).ok()?.host_str() == Some("auth.laudinger.de")
+        && !matches!(base, "https://music.home.laudinger.de" | "https://music.k3s.home.laudinger.de") {
+        return None;
+    }
+    (!sso.client_id.is_empty() && scope.split_whitespace().any(|s| s == "openid")).then_some(Sso { issuer, scope, ..sso })
 }
 
 struct Endpoints {
@@ -269,7 +286,11 @@ fn endpoints(http: &reqwest::blocking::Client, issuer: &str) -> Result<Endpoints
         return Err(Failure::error(format!("openid-configuration names issuer {:?}", field("issuer"))));
     }
     let endpoints = Endpoints { authorization: field("authorization_endpoint"), token: field("token_endpoint") };
-    if !endpoints.authorization.starts_with("http") || !endpoints.token.starts_with("http") {
+    let origin = reqwest::Url::parse(issuer).map_err(Failure::error)?.origin();
+    if ![&endpoints.authorization, &endpoints.token].iter().all(|endpoint| {
+        reqwest::Url::parse(endpoint).is_ok_and(|url| url.origin() == origin && url.username().is_empty()
+            && url.password().is_none() && url.fragment().is_none())
+    }) {
         return Err(Failure::error("openid-configuration without authorization/token endpoint"));
     }
     Ok(endpoints)
@@ -370,9 +391,11 @@ pub fn sign_in(base: &str) -> Result<SignedIn, Failure> {
     let http = http();
     let sso = probe(base).ok_or_else(|| Failure::error(t(Key::AccountUnavailable)))?;
     let endpoints = endpoints(&http, &sso.issuer)?;
-    let (verifier, state) = (pkce_verifier(), random_text(16));
+    let (verifier, state) = (random_text(32)?, random_text(16)?);
     let url = authorize_url(&endpoints.authorization, &sso.client_id, REDIRECT_URI, &sso.scope, &state, &pkce_challenge(&verifier));
     let answer = browser::authorize(&url, generation)?;
+    #[cfg(target_os = "ios")]
+    if answer.split('?').next() != Some(REDIRECT_URI) { return Err(Failure::error("OIDC callback")); }
     let code = parse_callback(&answer, &state).map_err(Failure::error)?;
     let tokens = token_request(
         &http,
@@ -441,7 +464,7 @@ impl Session {
         self
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Account>> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Option<Account>> {
         self.account.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -487,7 +510,10 @@ impl Session {
             return Some(current.access_token);
         }
         let form = [("grant_type", "refresh_token"), ("refresh_token", current.refresh_token.as_str()), ("client_id", current.client_id.as_str())];
-        match token_request(http, &current.token_endpoint, &form) {
+        let result = token_request(http, &current.token_endpoint, &form);
+        let mut slot = self.lock();
+        if slot.as_ref().map(|a| &a.access_token) != Some(&current.access_token) { return None; }
+        match result {
             Ok(tokens) => {
                 let name = account_name(&tokens);
                 let next = Account {
@@ -498,14 +524,14 @@ impl Session {
                     name: if name.is_empty() { current.name.clone() } else { name },
                     ..current
                 };
-                *self.lock() = Some(next.clone());
+                *slot = Some(next.clone());
                 if let Some(persist) = &self.persist {
                     persist(Some(&next));
                 }
                 Some(next.access_token)
             }
             Err(TokenError::Rejected(_)) => {
-                *self.lock() = None;
+                *slot = None;
                 self.expired.store(true, Ordering::SeqCst);
                 if let Some(persist) = &self.persist {
                     persist(None);
@@ -630,7 +656,7 @@ mod browser {
 
 /// iPhone: ASWebAuthenticationSession, which shows the sign-in in a sheet
 /// with Safari's cookies (a running session is reused) and catches the
-/// `klang://` redirect itself, so no URL scheme is registered for it.
+/// `klang://` redirect itself.
 #[cfg(target_os = "ios")]
 mod browser {
     use super::*;
@@ -811,7 +837,7 @@ mod tests {
         assert_eq!(verifier, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
         assert_eq!(pkce_challenge(&verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
         // Fresh ones: 43 URL-safe characters, never the same twice.
-        let (a, b) = (pkce_verifier(), pkce_verifier());
+        let (a, b) = (random_text(32).unwrap(), random_text(32).unwrap());
         assert_eq!(a.len(), 43);
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert_ne!(a, b);
@@ -844,6 +870,9 @@ mod tests {
 
     #[test]
     fn callback_is_checked() {
+        for bad in ["klang://other/callback?state=s&code=a", "/callback?state=s&code=a&code=b", "/callback?state=s&state=x&code=a"] {
+            assert!(parse_callback(bad, "s").is_err());
+        }
         assert_eq!(parse_callback("http://127.0.0.1:53683/callback?code=abc%2B1&state=xyz", "xyz"), Ok("abc+1".into()));
         assert_eq!(parse_callback("klang://oauth/callback?state=xyz&code=c0de&iss=https%3A%2F%2Fauth", "xyz"), Ok("c0de".into()));
         assert_eq!(parse_callback("/callback?code=abc&state=other", "xyz"), Err(Callback::StateMismatch));
@@ -855,6 +884,24 @@ mod tests {
         assert_eq!(parse_callback("/callback?error=access_denied&state=xyz", "xyz"), Err(Callback::Denied("access_denied".into())));
         assert_eq!(parse_callback("/callback?state=xyz", "xyz"), Err(Callback::Missing));
         assert_eq!(urldecode("a%20b%zz%2"), "a b%zz%2");
+    }
+
+    #[test]
+    fn normalize_server() {
+        assert_eq!(server(" Music.Example.Org/ ").as_deref(), Some("https://music.example.org"));
+        assert!(server("http://music.example.org").is_none());
+        assert!(server("https://user@music.example.org").is_none());
+    }
+
+    #[test]
+    #[ignore = "requires live music gate"]
+    fn live_discovery() {
+        let sso = probe("https://music.home.laudinger.de").unwrap();
+        let http = http();
+        let ep = endpoints(&http, &sso.issuer).unwrap();
+        let url = authorize_url(&ep.authorization, &sso.client_id, "klang://oauth/callback", &sso.scope,
+            &random_text(16).unwrap(), &pkce_challenge(&random_text(32).unwrap()));
+        assert!(http.get(url).send().unwrap().status().is_redirection());
     }
 
     #[test]
