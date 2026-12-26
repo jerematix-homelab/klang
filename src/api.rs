@@ -32,6 +32,10 @@ pub struct Settings {
     /// Optional HTTP Basic pair for the same gate.
     pub basic_user: String,
     pub basic_password: String,
+    /// This person's key for the gateway in front of the whole server, asked
+    /// for before any login (`X-App-Key`). Stays when signing out.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app_key: String,
     /// Offer what the library lacks from the catalogue, fetched to the server
     /// by the optional `klang-requests` extension. On unless switched off; the
     /// old key `downloads` defaulted to off, so it is renamed.
@@ -499,8 +503,10 @@ impl Client {
     /// The credentials for the music server on `request`, the one place they
     /// are added: the account's Bearer token (`token`), or else the gate's
     /// headers and Basic credentials (rows with an empty name or value are
-    /// skipped). Never both: Basic uses the Authorization header too.
-    fn gate(&self, mut request: reqwest::blocking::RequestBuilder, token: Option<&str>) -> reqwest::blocking::RequestBuilder {
+    /// skipped). Never both: Basic uses the Authorization header too. The app
+    /// key goes along either way.
+    fn gate(&self, request: reqwest::blocking::RequestBuilder, token: Option<&str>) -> reqwest::blocking::RequestBuilder {
+        let mut request = with_app_key(request, &self.settings.app_key);
         if let Some(token) = token {
             return request.bearer_auth(token);
         }
@@ -514,6 +520,10 @@ impl Client {
             request = request.basic_auth(&self.settings.basic_user, Some(&self.settings.basic_password));
         }
         request
+    }
+
+    pub fn app_key(&self) -> &str {
+        &self.settings.app_key
     }
 
     /// The music server's address, without a trailing slash.
@@ -595,6 +605,7 @@ impl Client {
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))
             .user_agent("klang/0.1")
+            .redirect(keep_keys_at_home(&settings.base))
             .build()
             .map_err(|error| format!("http client: {error}"))?;
         Ok(Self { http, settings, session })
@@ -1588,6 +1599,37 @@ fn first_artist(artist: &str) -> String {
     artist[..cut].trim().to_owned()
 }
 
+pub const APP_KEY: &str = "X-App-Key";
+
+/// `request` to the music server with the gateway's key, if there is one.
+pub fn with_app_key(request: reqwest::blocking::RequestBuilder, key: &str) -> reqwest::blocking::RequestBuilder {
+    // A pasted line break or the like can't be a header; without it the gateway says what is missing.
+    match reqwest::header::HeaderValue::from_str(key.trim()) {
+        Ok(mut value) if !value.is_empty() => {
+            value.set_sensitive(true);
+            request.header(APP_KEY, value)
+        }
+        _ => request,
+    }
+}
+
+/// A redirect from the music server to another host is not followed: the
+/// gate's headers would go along. Everything else is, as by default.
+fn keep_keys_at_home(base: &str) -> reqwest::redirect::Policy {
+    let home = reqwest::Url::parse(base.trim()).ok().map(|url| url.origin());
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if home.as_ref().is_some_and(|home| {
+            attempt.previous().last().is_some_and(|from| from.origin() == *home) && attempt.url().origin() != *home
+        }) {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 /// An HTTP client builder that works everywhere. On Android the system's
 /// certificate store is reachable only through the JVM, which a native-only
 /// app does not set up, so TLS is checked against Mozilla's root list there.
@@ -1816,6 +1858,7 @@ mod account_tests {
             headers: vec![Header { name: "X-Api-Key".into(), value: "old-key".into() }],
             basic_user: "gate".into(),
             basic_password: "pw".into(),
+            app_key: " jeremy-klang-k \n".into(),
             ..Default::default()
         };
         Client::with_session(settings, session).unwrap()
@@ -1848,6 +1891,9 @@ mod account_tests {
         assert!(last.contains("authorization: bearer a1"), "{last}");
         assert!(!last.contains("x-api-key") && !last.contains("basic"), "{last}");
         assert!(last.contains("u=jeremy"), "{last}");
+        // The gateway's key does, but never to the issuer's token endpoint.
+        assert!(last.contains("x-app-key: jeremy-klang-k"), "{last}");
+        assert!(heads.iter().filter(|head| head.contains("/token")).all(|head| !head.to_lowercase().contains("x-app-key")));
     }
 
     #[test]

@@ -244,9 +244,9 @@ pub fn server(input: &str) -> Option<String> {
 /// Whether the server offers account login: `{base}/_gate/sso` answers with
 /// the issuer and the client id. Anything else (404, an HTML page, a
 /// timeout) means no.
-pub fn probe(base: &str) -> Option<Sso> {
+pub fn probe(base: &str, app_key: &str) -> Option<Sso> {
     let url = format!("{}/_gate/sso", base.trim().trim_end_matches('/'));
-    let response = http().get(url).timeout(Duration::from_secs(6)).send().ok()?;
+    let response = crate::api::with_app_key(http().get(url), app_key).timeout(Duration::from_secs(6)).send().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -370,9 +370,9 @@ fn account_name(tokens: &Tokens) -> String {
 }
 
 /// The Navidrome user the server maps this account to: `{base}/_gate/me`.
-pub fn me(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<String, String> {
+pub fn me(http: &reqwest::blocking::Client, base: &str, app_key: &str, token: &str) -> Result<String, String> {
     let url = format!("{}/_gate/me", base.trim().trim_end_matches('/'));
-    let response = http.get(url).bearer_auth(token).send().map_err(|error| error.to_string())?;
+    let response = crate::api::with_app_key(http.get(url), app_key).bearer_auth(token).send().map_err(|error| error.to_string())?;
     if !response.status().is_success() {
         return Err(format!("_gate/me: HTTP {}", response.status()));
     }
@@ -386,10 +386,10 @@ pub fn me(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<S
 
 /// The whole sign-in against the server at `base`, blocking: the browser
 /// opens, and this returns once it came back (or gave up after 5 minutes).
-pub fn sign_in(base: &str) -> Result<SignedIn, Failure> {
+pub fn sign_in(base: &str, app_key: &str) -> Result<SignedIn, Failure> {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let http = http();
-    let sso = probe(base).ok_or_else(|| Failure::error(t(Key::AccountUnavailable)))?;
+    let sso = probe(base, app_key).ok_or_else(|| Failure::error(t(Key::AccountUnavailable)))?;
     let endpoints = endpoints(&http, &sso.issuer)?;
     let (verifier, state) = (random_text(32)?, random_text(16)?);
     let url = authorize_url(&endpoints.authorization, &sso.client_id, REDIRECT_URI, &sso.scope, &state, &pkce_challenge(&verifier));
@@ -411,7 +411,7 @@ pub fn sign_in(base: &str) -> Result<SignedIn, Failure> {
     .map_err(|error| Failure::error(match error {
         TokenError::Rejected(why) | TokenError::Unreachable(why) => why,
     }))?;
-    let user = me(&http, base, &tokens.access_token).map_err(Failure::error)?;
+    let user = me(&http, base, app_key, &tokens.access_token).map_err(Failure::error)?;
     Ok(SignedIn {
         account: Account {
             name: account_name(&tokens),
@@ -896,7 +896,7 @@ mod tests {
     #[test]
     #[ignore = "requires live music gate"]
     fn live_discovery() {
-        let sso = probe("https://music.home.laudinger.de").unwrap();
+        let sso = probe("https://music.home.laudinger.de", &std::env::var("KLANG_APP_KEY").unwrap_or_default()).unwrap();
         let http = http();
         let ep = endpoints(&http, &sso.issuer).unwrap();
         let url = authorize_url(&ep.authorization, &sso.client_id, "klang://oauth/callback", &sso.scope,

@@ -696,6 +696,13 @@ fn preview_login_and_albums() {
     app.login_error = Some(crate::i18n::t(Key::SessionExpired).to_owned());
     shot.shot("01e-login-account-expired-password", None);
 
+    // The gateway wants its key: the account stays signed in.
+    shot.account_login(PHONE);
+    shot.as_julia();
+    shot.app.login_error = Some("ping: HTTP 403 Forbidden app key required".to_owned());
+    shot.shot("01f-login-app-key", None);
+    shot.app.session.set(None);
+
     shot.scene(FULL).ready.albums = false;
     shot.shot("03-albums-loading", None);
     shot.scene(FULL);

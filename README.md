@@ -183,7 +183,9 @@ these redirect URIs:
 Signed in, every request to `{base}` carries `Authorization: Bearer <access
 token>`: Subsonic `/rest/*` including streams, downloads and cover art,
 `/klang-requests/*`, `/klang-echo/*` and `/_gate/me`. The gate headers and
-Basic auth are not sent then. klang still sends Subsonic's `u` (the name from
+Basic auth are not sent then. An app key (`X-App-Key`, set at the login or in
+the settings) goes along with every request to the server, account or not; a
+403 whose body says `app key required` asks for it without signing out. klang still sends Subsonic's `u` (the name from
 `/_gate/me`, which may differ from the account's) and `t`/`s` so the URLs keep
 their shape; Navidrome should go by the gate. A token that runs out within a minute is refreshed
 before it is sent, and a 401 from the gate (`WWW-Authenticate: Bearer

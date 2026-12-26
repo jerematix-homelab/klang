@@ -757,9 +757,16 @@ fn is_rejection(raw: &str) -> bool {
 }
 
 /// A failed request in words a listener understands; the raw text stays on hover.
+/// The gateway in front of everything wants its app key; says nothing about the login.
+fn wants_app_key(raw: &str) -> bool {
+    raw.contains("app key required")
+}
+
 fn human_error(raw: &str) -> &'static str {
     let lower = raw.to_lowercase();
-    if raw == t(Key::SessionExpired) {
+    if wants_app_key(raw) {
+        t(Key::AppKeyRefused)
+    } else if raw == t(Key::SessionExpired) {
         t(Key::SignInAgain)
     } else if lower.starts_with(&t(Key::AccountPrefix).to_lowercase()) {
         t(Key::AccountFailed)
@@ -2204,6 +2211,19 @@ fn write_settings_file(raw: &str) {
 
 #[cfg(target_os = "ios")]
 const SERVICE: &str = "cloud.laudinger.klang.oidc";
+#[cfg(target_os = "ios")]
+const APP_KEY_SERVICE: &str = "cloud.laudinger.klang.app-key";
+
+/// The gateway's key lives in the Keychain, not in the settings file.
+#[cfg(target_os = "ios")]
+fn store_app_key(base: &str, key: &str) {
+    use security_framework::passwords::*;
+    if key.is_empty() {
+        let _ = delete_generic_password(APP_KEY_SERVICE, base);
+    } else {
+        let _ = set_generic_password(APP_KEY_SERVICE, base, key.as_bytes());
+    }
+}
 
 #[cfg(target_os = "ios")]
 fn store_account(base: &str, account: Option<&auth::Account>) {
@@ -2259,6 +2279,10 @@ impl App {
         if settings.account.is_none() && settings.password.is_empty() && !settings.base.is_empty() {
             settings.account = security_framework::passwords::get_generic_password(SERVICE, &settings.base)
                 .ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        }
+        #[cfg(target_os = "ios")]
+        if let Ok(key) = security_framework::passwords::get_generic_password(APP_KEY_SERVICE, &settings.base) {
+            settings.app_key = String::from_utf8(key).unwrap_or_default();
         }
         if settings.account.is_some() {
             settings.password.clear();
@@ -2383,11 +2407,15 @@ impl App {
         #[cfg(target_os = "ios")]
         let account = {
             store_account(&self.settings.base, account.as_ref());
+            store_app_key(&self.settings.base, self.settings.app_key.trim());
             None
         };
         #[cfg(not(target_os = "ios"))]
         let account = account.clone();
-        let settings = Settings { account, ..self.settings.clone() };
+        #[allow(unused_mut)]
+        let mut settings = Settings { account, ..self.settings.clone() };
+        #[cfg(target_os = "ios")]
+        settings.app_key.clear();
         if let Ok(raw) = serde_json::to_string_pretty(&settings) {
             write_settings_file(&raw);
         }
@@ -3578,7 +3606,7 @@ impl App {
                     self.client = None;
                     self.reconnect_at = None;
                     // With an account it was the gate that refused it, not a header.
-                    let account = self.session.active() && is_rejection(&error);
+                    let account = self.session.active() && is_rejection(&error) && !wants_app_key(&error);
                     self.login_error = Some(if account { format!("{}: {error}", t(Key::AccountPrefix)) } else { error });
                 }
                 Msg::LoginFailed(error) => {
@@ -4375,8 +4403,26 @@ impl App {
         let mut submit = false;
         ui.add_space(SPACE_XL);
         submit |= login_field(ui, "Server", &mut self.settings.base, false, "https://music.example.org");
+        let before = self.settings.app_key.clone();
+        submit |= login_field(ui, t(Key::AppKeyOptional), &mut self.settings.app_key, true, "name-klang-…");
+        if before != self.settings.app_key {
+            // Without the key the gateway hides whether there is an account login.
+            self.sso_typed = (String::new(), 0.0);
+        }
         self.ask_sso(ctx);
         let offered = self.account_offered();
+        // Only the gateway's key was missing: the account is still signed in.
+        if self.session.active() && self.login_error.as_deref().is_some_and(wants_app_key) {
+            self.login_error_box(ui);
+            ui.add_space(SPACE_S);
+            submit |= accent_button(ui, None, t(Key::Connect), ui.available_width()).clicked();
+            if submit {
+                self.logged_in = true;
+                self.reconnect_tries = 0;
+                self.connect(ctx);
+            }
+            return;
+        }
         if offered {
             // The server has one account for everything: that leads, the
             // Navidrome password waits folded underneath.
@@ -4515,8 +4561,9 @@ impl App {
         }
         self.sso_asked = base.clone();
         ctx.request_repaint();
+        let app_key = self.settings.app_key.clone();
         self.spawn_free(ctx, move || {
-            let sso = auth::probe(&base);
+            let sso = auth::probe(&base, &app_key);
             Msg::Sso(base, sso)
         });
     }
@@ -4526,10 +4573,11 @@ impl App {
     fn start_sign_in(&mut self, ctx: &egui::Context) {
         let Some(base) = auth::server(&self.settings.base) else { return };
         self.settings.base = base.clone();
+        let app_key = self.settings.app_key.clone();
         let (reply, answer) = channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let _ = reply.send(auth::sign_in(&base));
+            let _ = reply.send(auth::sign_in(&base, &app_key));
             repaint.request_repaint();
         });
         self.signing_in = Some(answer);
@@ -4990,6 +5038,17 @@ impl App {
                 }
                 ui.add_space(SPACE_XS);
             }
+            let mut save_key = login_field(ui, t(Key::AppKeyOptional), &mut self.settings.app_key, true, "name-klang-…");
+            let new_key = self.client.as_ref().is_some_and(|client| client.app_key() != self.settings.app_key);
+            if new_key {
+                save_key |= outline_button(ui, t(Key::AppKeySave), ui.available_width()).clicked();
+            }
+            if new_key && save_key {
+                self.reconnect_tries = 0;
+                self.connect(ctx);
+                close = true;
+            }
+            ui.add_space(SPACE_XS);
             if quiet_link(ui, t(Key::SignOut)).clicked() {
                 // Signing out of the account forgets its tokens; the password stays as it was.
                 if self.session.active() {
@@ -5003,6 +5062,10 @@ impl App {
         });
         if close || outside {
             self.settings_open = false;
+            // Closed without saving: the key in use stays.
+            if let Some(client) = &self.client {
+                self.settings.app_key = client.app_key().to_owned();
+            }
         }
     }
 
